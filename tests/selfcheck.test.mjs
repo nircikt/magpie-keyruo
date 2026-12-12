@@ -127,7 +127,11 @@ test("V15: files includes tests and scripts, excludes the release tool", () => {
 
 // ---- null args: a default of `= {}` only covers undefined, not null ----
 test("null args: hooks must not throw a raw TypeError when handed null", async () => {
-  const hooks = await KeyRuoPlugin({ client: {} }, {})
+  // usage 必须注入 stub + 短超时：否则 null 参数测试会真打 api.keyruo.com 并等满 15s。
+  const hooks = await KeyRuoPlugin({ client: {} }, {
+    fetch: async () => new Response(JSON.stringify({ isValid: true }), { status: 200, headers: { "content-type": "application/json" } }),
+    usageTimeoutMs: 50,
+  })
   await assert.doesNotReject(() => hooks.config(null), "config(null) throwing would kill host startup")
   await assert.doesNotReject(
     () => hooks.auth.usage(async () => ({ type: "api", key: "k" }), {}, null),

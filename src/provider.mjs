@@ -17,7 +17,8 @@ export const ICON = createRequire(import.meta.url)("../package.json").magpie.ico
 export const TEXT_ONLY = { text: true, image: false, audio: false, video: false, pdf: false }
 
 // 静态兜底模型（动态目录拉不到时用）
-// def.id = 上游真正接受的 id；外层 key（展示 id）可与之一致或不同
+// def.id = 上游真正接受的 id；外层 key（展示 id）可与之一致或不同。
+// context/output 目前无实测证据，保守沿用旧值作为兜底，避免凭印象调大/调小（D6：模型目录以实测为准）。
 export const MODEL_DEFS = [
   { id: "gpt-6.1-sol", name: "GPT-6.1 Sol (KeyRuo)", context: 200000, output: 32000, reasoning: false, free: false, rate: 1 },
 ]

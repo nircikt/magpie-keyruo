@@ -1,7 +1,7 @@
 {
   "name": "magpie-keyruo",
-  "version": "0.1.1",
-  "description": "Production-grade magpie provider plugin skeleton",
+  "version": "0.2.0",
+  "description": "KeyRuo provider plugin for magpie — static API key auth, dynamic model catalog, SSE relay, real /v1/usage quota",
   "type": "module",
   "main": "./index.mjs",
   "exports": "./index.mjs",
@@ -15,5 +15,5 @@
     "providers": { "keyruo": { "id": "keyruo", "name": "KeyRuo", "website": "https://keyruo.com" } },
     "maxConcurrency": 1
   },
-  "scripts": { "test": "node --test", "check": "node scripts/check.mjs" }
+  "scripts": { "test": "node --test --test-timeout=20000", "check": "node scripts/check.mjs" }
 }

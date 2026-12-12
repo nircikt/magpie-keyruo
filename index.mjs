@@ -1,34 +1,53 @@
 // 生产级装配骨架 —— index 只做接线，协议细节全在 src/
-// 复制后按需增删 auth / tool / usage / checkin / refresh
 // 修复记录：
-//   B4  refresh 对 200 响应零校验曾把坏 body（缺 access_token / NaN / 200 错误信封）合并进账号
-//       —— 一次上游抖动就毁凭据。现在 200 也过业务码检查，缺 access_token 不合并，
-//       expires 仅在 Number.isFinite 时给出；且锁内 CAS（stored.refresh 已轮换就不二次消费）。
 //   B11 动态目录 parse 合并 MODEL_DEFS 静态元数据——上游 /models 不带模态信息，
 //       原实现刷新后把多模态/推理模型静默降级成纯文本。
-//   B12 refresh/usage 的 fetch 带 UA（裸 node UA 比自造更易 403）；usage 透传宿主 signal + 10s 超时
+//   B12 usage 的 fetch 带 UA（裸 node UA 比自造更易 403）；透传宿主 signal + 可注入超时
 //       （原显式 signal: undefined 会永挂）。
+//   KR  去掉伪 refresh / refreshLead / TOKEN_TTL_MS：KeyRuo 是静态 API key，
+//       auth 只保留 provider/icon/maxConcurrency/methods/loader/usage。
+//   KR  usage 读真实 /v1/usage 字段（balance/remaining/unit/planName/isValid/daily_usage）；
+//       空串/null/false 不再被 Number() 吞成 0。
 //   P3  删死 import / try{throw}catch 噪音 / 双重静态兜底 / UA 版本双真源。
 import { createRequire } from "node:module"
 import {
   PROVIDER, PROVIDER_NAME, BASE, ICON, SDK,
   modelsForConfig, modelsForProvider, modelEntry, MODEL_DEFS,
 } from "./src/provider.mjs"
-import { tokenOf, successOf, failedOf, withAccountLock, dedupeByToken, isTerminalExpiry } from "./src/auth.mjs"
+import { tokenOf } from "./src/auth.mjs"
 import { createRelay } from "./src/relay.mjs"
 import { createCatalogReader } from "./src/catalog.mjs"
-import { errorResponse, asApiError } from "./src/errors.mjs"
+import { errorResponse, asApiError, isAuthCode, isCreditCode, isModelCode } from "./src/errors.mjs"
 
 const VERSION = createRequire(import.meta.url)("./package.json").version
 const log = (...args) => { /* 挂到 ctx.client.app.log；token 绝不进日志 */ }
 // ⚠ UA 必须按真实客户端抓包替换：自造 UA 会被上游 403 TM.00000001（网络繁忙，静默不可查）
 // P3：版本号单一真源用 package.json 的 VERSION，不再手写双真源
 const USER_AGENT = `magpie-keyruo/${VERSION}`
-const TOKEN_TTL_MS = 90 * 24 * 3600_000   // 换成上游真实 TTL（B14 提示：真实 TTL 短时必须同步收紧 refreshLead）
-const USAGE_TIMEOUT_MS = 10_000           // B12：usage 也不能永挂
+const USAGE_TIMEOUT_MS = 15_000           // KeyRuo /v1/usage 实测较慢；仍真正 abort 底层 fetch
+// 空串/null/布尔不得被 Number() 吞成 0（O4）；0 只在厂商明确报数字 0 时才算。
+const numOrNull = (v) => {
+  if (typeof v === "number") return Number.isFinite(v) ? v : null
+  if (typeof v === "string" && v.trim() !== "") {
+    const n = Number(v)
+    return Number.isFinite(n) ? n : null
+  }
+  return null
+}
+const pickText = (...values) => {
+  for (const v of values) if (typeof v === "string" && v.trim()) return v.trim()
+  return undefined
+}
+// 0/负/NaN 一律回退默认（0 = 禁用超时是另一种语义，不在这里打开）。
+const positiveMs = (v, fallback) => {
+  const n = Number(v)
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback
+}
 
 export const KeyRuoPlugin = async (input, options) => {
   const fetchImpl = typeof options?.fetch === "function" ? options.fetch : globalThis.fetch
+  // 超时可注入：工厂 options.usageTimeoutMs 或每次调用 opts.timeoutMs（测试不再真等 15s）。
+  const usageTimeoutMs = positiveMs(options?.usageTimeoutMs, USAGE_TIMEOUT_MS)
 
   const catalog = createCatalogReader({
     fetchImpl,
@@ -42,7 +61,7 @@ export const KeyRuoPlugin = async (input, options) => {
           const def = {
             ...base,
             id: m.id,
-            name: m.name ?? base.name,
+            name: pickText(m.display_name, m.name, base.name),
             context: m.context ?? base.context,
             output: m.output ?? base.output,
           }
@@ -58,6 +77,7 @@ export const KeyRuoPlugin = async (input, options) => {
     fetchImpl,
     getAuth,
     tokenOf,
+    ttfbMs: options?.ttfbMs,
     getHeaders: () => ({ "user-agent": USER_AGENT }),
   })
 
@@ -79,10 +99,6 @@ export const KeyRuoPlugin = async (input, options) => {
       provider: PROVIDER,
       icon: ICON,
       maxConcurrency: 1,
-      // G13：lead 必须 clamp，否则短 TTL token 会「永远该刷新」。min(TTL/3, 40min)
-      // B14 提示：TOKEN_TTL_MS 是占位值，换成真实 TTL 后这里自动跟随
-      refreshLead: Math.min(TOKEN_TTL_MS / 3, 40 * 60_000),
-
       methods: [
         {
           type: "api",
@@ -121,96 +137,94 @@ export const KeyRuoPlugin = async (input, options) => {
         return { ...base, fetch: makeRelay(getAuth) }
       },
 
-      async refresh(auth, provider) {
-        if (!auth?.refresh) return            // 无需续期
-        const accountPath = auth.accountId ? `${PROVIDER}#${auth.accountId}` : PROVIDER
-        // F1：账号级 lock（两参，fn 在锁内运行）+ 进程内 replay 闸，双保险防一次性 token 被消费两次
-        return withAccountLock(input.client, accountPath, async (stored) => {
-          // B7：锁内 CAS——宿主记录里的 refresh 已被轮换（别的进程/上次刷新已消费）就不二次消费
-          if (stored?.refresh && auth.refresh && stored.refresh !== auth.refresh) return stored
-          return dedupeByToken(auth.refresh, async () => {
-            // B12：带 UA（自造都 403，裸 node UA 更糟）；网络错误直接上抛，宿主 30s 后重试，保留旧 token
-            const res = await fetchImpl(`${BASE}/oauth/token`, {
-              method: "POST",
-              headers: { "content-type": "application/json", "user-agent": USER_AGENT },
-              body: JSON.stringify({ refresh_token: auth.refresh }),
-            })
-            if (!res.ok) {
-              // G12：终局码从【响应体】读，不是账号记录字段；只有明确终局才标 expired
-              const body = await res.json().catch(() => ({}))
-              // B8：取码链补嵌套 error 对象；isTerminalExpiry 自身也解包
-              if (isTerminalExpiry(body.code ?? body.error, res.status)) {
-                const err = new Error("会话已过期，请重新登录")
-                err.signIn = "expired"
-                throw err
-              }
-              return                          // 5xx/抖动：保留旧 token，宿主下次重试
-            }
-            const fresh = await res.json()
-            // B4：200 也可能带业务错误信封（new-api 栈常见）；refresh 路径也要过业务码检查
-            const code = fresh?.code ?? fresh?.error_code ?? fresh?.error?.code
-            if (code !== undefined && code !== 0 && code !== 200 && !/^(ok|success)$/i.test(String(code))) {
-              if (isTerminalExpiry(fresh.error ?? code, res.status)) {
-                const err = new Error("会话已过期，请重新登录")
-                err.signIn = "expired"
-                throw err
-              }
-              return                          // 抖动：保留旧 token
-            }
-            if (!fresh?.access_token) return  // B4：坏 body 绝不合并——undefined/NaN 进账号 = 毁凭据
-            // refresh 返回值是【合并】到旧账号；只给新字段；expires 仅在有限数时给出（B4）
-            return {
-              access: fresh.access_token,
-              ...(fresh.refresh_token ? { refresh: fresh.refresh_token } : {}),
-              ...(Number.isFinite(fresh.expires_in) ? { expires: Date.now() + fresh.expires_in * 1000 } : {}),
-            }
-          })
-        })
-      },
-
       async usage(getAuth, _provider, opts = {}) {
         const a = await getAuth()
         if (!tokenOf(a)) return { windows: [] }
-        // O4/参数归一：默认值 `= {}` 只兜 undefined，兜不住 null；解构 null 会抛裸 TypeError（宿主无法分类）
         const signal = opts?.signal
-        // B12 + C3/C5：带 UA + 合并宿主 signal + 10s 超时；超时真正 abort 底层 fetch，
-        // 且 race 覆盖【整个读取过程】（headers 后的 body 读也在预算内，不再只 race fetch）
+        const timeoutMs = positiveMs(opts?.timeoutMs, usageTimeoutMs)
         const ctrl = new AbortController()
         const merged = signal ? AbortSignal.any([signal, ctrl.signal]) : ctrl.signal
         let timer
+        let timedOut = false
         const timeout = new Promise((_, reject) => {
-          timer = setTimeout(() => { ctrl.abort(new Error("usage timeout")); reject(new Error("usage timeout")) }, USAGE_TIMEOUT_MS)
+          timer = setTimeout(() => {
+            timedOut = true
+            ctrl.abort(new Error("usage timeout"))
+            reject(new Error("usage timeout"))
+          }, timeoutMs)
         })
         const work = (async () => {
-          const res = await fetchImpl(`${BASE}/usage`, {
-            headers: { authorization: `Bearer ${tokenOf(a)}`, "user-agent": USER_AGENT }, signal: merged,
-          })
-          // F2：401 先看 body 是否只在说"模型不可用"（裸 401 例外），别一律标 expired
-          if (res.status === 401) {
-            const body = await res.json().catch(() => ({}))
-            const e = asApiError(401, body)
-            if (e.code === "model_unavailable") return { error: e.message, windows: [] }
-            return { signIn: "expired", windows: [] }
+          let res
+          try {
+            res = await fetchImpl(`${BASE}/usage`, {
+              headers: { authorization: `Bearer ${tokenOf(a)}`, "user-agent": USER_AGENT }, signal: merged,
+            })
+          } catch (error) {
+            // 宿主主动取消 vs 内部超时：前者给 cancelled，后者只给 error（都不标 expired）。
+            if (signal?.aborted) return { signIn: "kept", cancelled: true, error: "请求已取消", windows: [] }
+            throw error
           }
-          if (!res.ok) return { error: `KeyRuo ${res.status}`, windows: [] }
-          const u = await res.json()
+          // 所有状态码先读 body 一次：200 也可能是错误信封，非 JSON 也要留诊断文本。
+          const raw = await res.text().catch(() => "")
+          let u
+          try { u = JSON.parse(raw) } catch { u = null }
+          const envelope = u && typeof u === "object" ? u : { message: raw?.slice(0, 200) }
+          const err = asApiError(res.status, envelope)
+          const msg = String(envelope?.message ?? err.message ?? "KeyRuo usage 不可用")
+          if (res.status !== 200 || u === null) {
+            if (err.code === "session_expired") return { signIn: "expired", error: msg, windows: [] }
+            if (err.code === "model_unavailable") return { error: msg, windows: [] }
+            if (res.status === 403 || res.status >= 500 || (res.status === 200 && u === null)) {
+              return { signIn: "kept", error: msg, windows: [] }
+            }
+            return { signIn: "kept", error: `KeyRuo ${res.status}${msg ? `: ${msg}` : ""}`.slice(0, 240), windows: [] }
+          }
+          // HTTP 200 业务码也走同一错误层：认证码必须 expired，额度码给 error，模型码不标账号。
+          if (err.code === "session_expired") return { signIn: "expired", error: msg, windows: [] }
+          if (err.code === "rate_limited" || err.code === "concurrent") return { error: msg, windows: [] }
+          if (err.code === "model_unavailable") return { error: msg, windows: [] }
+          if (isAuthCode(envelope?.code ?? envelope?.error?.code, envelope?.message)) return { signIn: "expired", error: msg, windows: [] }
+          if (isCreditCode(envelope?.code ?? envelope?.error?.code, envelope?.message)) return { error: msg, windows: [] }
+          if (isModelCode(envelope?.code ?? envelope?.error?.code, envelope?.message)) return { error: msg, windows: [] }
+          if (envelope?.isValid === false) return { signIn: "expired", error: "KeyRuo API key 已失效", windows: [] }
+          const u2 = envelope
+          // 真实字段：balance 优先，remaining 兜底；只有有限数字才进窗口。
+          const balanceNum = numOrNull(u2?.balance) ?? numOrNull(u2?.remaining)
+          const windows = []
+          if (balanceNum !== null) {
+            const unit = pickText(u2?.unit)
+            // aside 窗口：只给 balance/unit，绝不带 used（0 会被 UI 当"已用 0"）。
+            windows.push({
+              name: "余额",
+              balance: balanceNum,
+              ...(unit ? { unit } : {}),
+              aside: true,
+              display: unit ? `${balanceNum} ${unit}` : `${balanceNum}`,
+            })
+          }
+          // daily_usage 语义未经实测确认：只给 aside display，不给 used，避免把请求数当额度已用。
+          const daily = Array.isArray(u2?.daily_usage) ? u2.daily_usage.find((d) => d && typeof d === "object") : null
+          if (daily) {
+            const dailyNum = numOrNull(daily.requests) ?? numOrNull(daily.count) ?? numOrNull(daily.usage) ?? numOrNull(daily.total) ?? numOrNull(daily.tokens)
+            if (dailyNum !== null) windows.push({ name: "今日请求", aside: true, display: `${dailyNum} 次` })
+          }
           return {
-            plan: u.plan,
-            // G15：used 必须是有限数；厂商没说就省略（绝不送 0），否则额度条永远 100%
-            windows: [{ name: "5h", ...(Number.isFinite(u.used_pct) ? { used: u.used_pct } : {}),
-                        ...(Number.isFinite(u.used_pct) ? {} : { display: String(u.used_text ?? "—") }),
-                        resetsAt: u.reset_at, span: 18000 }],
+            plan: pickText(u2?.planName, u2?.plan) ?? "KeyRuo",
+            renew: "off",
+            windows,
           }
         })()
         try {
           return await Promise.race([work, timeout])
         } catch (error) {
+          // 超时/网络失败：只给 error，绝不标 expired（否则一次抖动就废掉账号）。
+          if (timedOut) return { error: "usage timeout", windows: [] }
+          if (signal?.aborted) return { signIn: "kept", cancelled: true, error: "请求已取消", windows: [] }
           return { error: String(error?.message ?? error), windows: [] }
         } finally {
           clearTimeout(timer)
         }
       },
-
       // 签到（可选）：无公开端点就返回 inactive，别谎报到账
       // async checkin(getAuth) {
       //   const a = await getAuth()
@@ -236,6 +250,6 @@ export const KeyRuoPlugin = async (input, options) => {
     // tool 钩子：加进插件本身——同一工厂返回值里 tool 与 provider 并列（不建独立 tools 插件包，也不多导出函数）
     // tool: { my_tool: { description, args, async execute(args, ctx) { ... } } },
 
-    _internal: { PROVIDER, BASE, VERSION, modelsForConfig, modelsForProvider, successOf, failedOf },
+    _internal: { PROVIDER, BASE, VERSION, modelsForConfig, modelsForProvider },
   }
 }

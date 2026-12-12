@@ -82,8 +82,8 @@ try {
   const loader = await hooks.auth.loader(async () => ({ type: "api", key: "" }))
   check(typeof loader.baseURL === "string" && typeof loader.fetch === "function", "loader 至少给 baseURL+fetch")
 
-  // ---------- 3.5 运行时行为自检（真调用 relay/refresh/usage，stub 注入，非形状扫描）----------
-  // 原版只扫形状：6 个高危 bug（重试双计费/错误信封透传/refresh 毁凭据/日志泄 token…）全部漏检
+  // ---------- 3.5 运行时行为自检（真调用 relay/usage，stub 注入，非形状扫描）----------
+  // 原版只扫形状：6 个高危 bug（重试双计费/错误信封透传/usage 永挂/日志泄 token…）全部漏检
   try {
     const srcUrl = new URL("src/", entryUrl)
     const { createRelay } = await import(new URL("relay.mjs", srcUrl))
@@ -126,22 +126,14 @@ try {
     check(outD.status === 200, `字符串成功码 "200" 不误判（实际 ${outD.status}）`)
     await outD.text()
 
-    // B4：refresh 200 坏信封 → 返回 undefined 保留旧 token（不合并 undefined/NaN 进账号）
-    const mkAuth = (stub) => factories[0][1]({ client: { auth: { lock: async (_a, fn) => fn({}) } } }, { fetch: stub })
-    const refreshOk = await (await mkAuth(async () => new Response(JSON.stringify({ access_token: "n", refresh_token: "r2", expires_in: 3600 }), { status: 200, headers: { "content-type": "application/json" } })))
-      .auth.refresh({ type: "api", key: "k", refresh: `check-${Math.random()}` }, {})
-    check(refreshOk?.access === "n" && Number.isFinite(refreshOk?.expires), "refresh 正常响应合并 access + finite expires")
-    const refreshBad = await (await mkAuth(async () => new Response(JSON.stringify({ code: "ok" }), { status: 200, headers: { "content-type": "application/json" } })))
-      .auth.refresh({ type: "api", key: "k", refresh: `check-${Math.random()}` }, {})
-    check(refreshBad === undefined, "refresh 200 缺 access_token 不合并（返回 undefined 保留旧 token）")
+    // KR：静态 API key 插件不暴露 refresh/refreshLead（删除 OAuth 残留）
+    const mkAuth = (impl) => factories[0][1]({ client: {} }, { fetch: impl, usageTimeoutMs: 100 })
+    const h = await mkAuth(async () => new Response("{}", { status: 200 }))
+    check(h.auth.refresh === undefined && h.auth.refreshLead === undefined, "auth 无 refresh/refreshLead")
+    check(!("TOKEN_TTL_MS" in h.auth) && h.auth.methods.every((m) => m.type === "api"),
+      "auth 只有 api method（无 oauth/伪 refresh）")
 
-    // B12：refresh 带 UA（裸 node UA 更易 403 TM.00000001）
-    let seenUA = ""
-    await (await mkAuth(async (_u, init) => { seenUA = init?.headers?.["user-agent"] ?? ""; return new Response(JSON.stringify({ access_token: "n" }), { status: 200, headers: { "content-type": "application/json" } }) }))
-      .auth.refresh({ type: "api", key: "k", refresh: `check-${Math.random()}` }, {})
-    check(/magpie|KeyRuo/i.test(seenUA), `refresh 请求带 user-agent（实际 "${seenUA}"）`)
-
-    // B12：usage 上游挂死不永挂（stub 永挂 → error 返回）
+    // B12：usage 上游挂死不永挂（stub 永挂 + 注入超时 → error 返回，不真等 15s）
     const usageOut = await (await mkAuth(() => new Promise(() => {})))
       .auth.usage(async () => ({ type: "api", key: "k" }), {}, {})
     check(!!usageOut?.error, "usage 上游挂死 → error 返回（不再永挂）")
