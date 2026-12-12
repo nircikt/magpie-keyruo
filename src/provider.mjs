@@ -19,7 +19,7 @@ export const TEXT_ONLY = { text: true, image: false, audio: false, video: false,
 // 静态兜底模型（动态目录拉不到时用）
 // def.id = 上游真正接受的 id；外层 key（展示 id）可与之一致或不同
 export const MODEL_DEFS = [
-  { id: "keyruo-auto", name: "KeyRuo Auto", context: 200000, output: 32000, reasoning: false, free: false, rate: 1 },
+  { id: "gpt-6.1-sol", name: "GPT-6.1 Sol (KeyRuo)", context: 200000, output: 32000, reasoning: false, free: false, rate: 1 },
 ]
 
 // 统一产模型条目：静态(config)与动态(provider.models)共用，避免两处字段漂移。
