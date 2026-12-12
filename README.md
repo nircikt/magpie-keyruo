@@ -24,6 +24,17 @@ KeyRuo（KEY RUO / api.keyruo.com）的 magpie provider 插件：把该站点的
 - 401 + 精确认证码（`API_KEY_REQUIRED` / `INVALID_API_KEY` / `API_KEY_DISABLED`）→ `signIn:"expired"`；401 非认证码只给 error；403/5xx/额度不可读 → `signIn:"kept"`，绝不标 expired
 - 超时（默认 15s，可注入）只给 `error`，不标 `expired`
 
+## 设置页兑换入口（v0.2.2）
+
+在 **供应商 → KeyRuo → 兑换码 → 输入兑换码** 中，选择已经登录的面板账号，粘贴兑换码并点击「确认兑换」。结果直接显示在原设置窗口，成功后显示余额变化并通知宿主刷新额度；「兑换历史」仅展示脱敏记录。
+
+- 复用现有登录态；API key 登录的账号需要先使用面板账号登录方式。
+- 页面过期时点击「重新载入」；不会自动重提兑换请求。提交结果未知时先查询历史。
+- 仅监听本机 `127.0.0.1:3499`，桌面 iframe 使用 `http://localhost:3499/`。可通过插件选项 `uiPort` 调整端口，`ui:false` 关闭页面服务。
+- 宿主 GUI 的 provider context 为 `keyruo-plugin`；凭据的 provider id 仍是 `keyruo`。面板只注册到本插件的供应商设置中。
+- 旧插件宿主退出后，新实例自动接管同版本、同配置目录的监听端口，无需重启 magpie。
+- 提交前在插件自有 `keyruo-ui-submissions/` 中原子记录账号/代码组合的 SHA-256 指纹。记录不含原码、凭据或上游文案；成功与待核实记录跨热重载保留，不按时间自动解锁。明确失败才释放；普通历史查询不会解除待核实提交的防重保护。
+
 ## 兑换码工具（同包 tool）
 
 `redeem_code`（写）/ `redeem_history`（只读）与插件登录态共用 `plugin-auth.json` 里的面板凭据。
@@ -57,7 +68,7 @@ magpie provider test keyruo
 ```powershell
 node --test --test-timeout=20000 tests/*.test.mjs
 node scripts/check.mjs
-node scripts/verify-release.mjs . v0.2.1 github:nircikt/magpie-keyruo#<sha>
+node scripts/verify-release.mjs . v0.2.2 github:nircikt/magpie-keyruo#<sha>
 ```
 
 ## 逆向依据

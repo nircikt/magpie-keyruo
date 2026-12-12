@@ -1,0 +1,267 @@
+// Desktop provider-panel transport. No credentials or redemption codes enter options or logs.
+import { createServer } from "node:http"
+import { readFileSync, mkdirSync, openSync, writeFileSync, fsyncSync, closeSync, renameSync, unlinkSync } from "node:fs"
+import { randomBytes, createHash, timingSafeEqual } from "node:crypto"
+import { join, resolve } from "node:path"
+import { createRequire } from "node:module"
+import { readAuthStore, accountRecords, credentialOf } from "./tools.mjs"
+import { MAX_CODE_LENGTH } from "./panel.mjs"
+
+const VERSION = createRequire(import.meta.url)("../package.json").version
+const MARKER = "magpie-keyruo-redeem-ui"
+const MAX_BODY = 8192
+const CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src http://127.0.0.1:* http://localhost:*; frame-ancestors wails: http://wails.localhost http://127.0.0.1:* http://localhost:*; base-uri 'none'; form-action 'none'"
+
+export function uiPortOf(value, fallback = 3499) {
+  if (value === undefined || value === null || value === "") return fallback
+  const n = typeof value === "number" || (typeof value === "string" && /^\d+$/.test(value)) ? Number(value) : NaN
+  if (!Number.isInteger(n) || n < 1 || n > 65535) throw new Error("KeyRuo uiPort 必须是 1–65535 整数")
+  return n
+}
+const jsonEscape = (value) => JSON.stringify(value).replace(/</g, "\\u003c")
+
+function page(token) {
+  return `<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>KeyRuo 兑换码</title>
+<style>:root{color-scheme:light dark}*{box-sizing:border-box}body{margin:0;padding:8px;font:13px/1.5 system-ui,sans-serif;color:CanvasText;background:Canvas}label{display:block;margin:7px 0}select,input{width:100%;padding:8px;border:1px solid GrayText;border-radius:6px;background:Field;color:FieldText}button{padding:7px 14px;border:1px solid GrayText;border-radius:6px;cursor:pointer}button:disabled{opacity:.5;cursor:default}.bar{display:flex;gap:8px;margin-top:10px}.note{opacity:.7;font-size:12px}#status{white-space:pre-wrap;overflow-wrap:anywhere;margin:10px 0}#history{max-height:140px;overflow:auto;white-space:pre-wrap;font-size:12px}h3{margin:0;font-size:14px}</style>
+<h3>兑换到 KeyRuo 面板账号</h3><label>目标账号<select id="account" aria-label="目标账号"><option value="">正在读取…</option></select></label><div id="hint" class="note"></div>
+<label>兑换码<input id="code" type="password" autocomplete="off" spellcheck="false" maxlength="${MAX_CODE_LENGTH}" placeholder="粘贴兑换码，不是 sk API key"></label>
+<div class="bar"><button id="redeem" type="button" disabled>确认兑换</button><button id="lookup" type="button" disabled>兑换历史</button><button id="reload" type="button">重新载入</button></div>
+<p id="status" role="status" aria-live="polite"></p><pre id="history"></pre><p class="note">仅提交到上方明确选中的账号。结果待核实时先查历史，不重复提交。</p>
+<script>
+const TOKEN=${jsonEscape(token)};
+const $=id=>document.getElementById(id);let busy=false, ready=false;const uncertain=new Set();
+const resize=()=>parent.postMessage({magpie:1,method:'size',params:{height:Math.min(620,Math.max(340,document.documentElement.scrollHeight))}},'*');
+new ResizeObserver(resize).observe(document.body);resize();
+function controls(){const a=$('account').value;$('redeem').disabled=busy||!ready||!a||!$('code').value.trim()||uncertain.has(a);$('lookup').disabled=busy||!ready||!a;$('account').disabled=busy;$('code').disabled=busy;$('reload').disabled=busy;}
+const errorMessage=e=>e.status===403?'页面已更新，请点击「重新载入」后重新选择账号。':e.message;
+$('reload').onclick=()=>{if(!busy)location.reload();};
+async function api(path,body){const r=await fetch(new URL(path,location.href),{method:body?'POST':'GET',headers:{'x-keyruo-ui-token':TOKEN,...(body?{'content-type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})});let out;try{out=await r.json();}catch(e){if(r.ok)throw e;}if(!r.ok)throw Object.assign(new Error(out?.message||'请求失败'),{status:r.status});return out;}
+async function load(){try{const r=await api('api/accounts');$('account').replaceChildren();const first=document.createElement('option');first.value='';first.textContent='请选择目标账号';$('account').append(first);for(const a of r.accounts){const o=document.createElement('option');o.value=a.id;o.textContent=a.label+(a.panel?'':'（请先用面板账号登录）');o.disabled=!a.panel;$('account').append(o)}ready=true;$('hint').textContent=r.accounts.length?'账号选择只影响本次兑换。':'请先在 KeyRuo 登录方式中选择「面板账号（邮箱+密码）」。';}catch(e){$('status').textContent=errorMessage(e)}controls();resize();}
+$('code').oninput=controls;$('account').onchange=()=>{controls();$('status').textContent=uncertain.has($('account').value)?'这个账号有待核实的提交，请先查看兑换历史。':'';};
+$('redeem').onclick=async()=>{if(busy||$('redeem').disabled)return;const account=$('account').value,code=$('code').value;busy=true;controls();$('status').textContent='正在兑换，请勿重复提交…';try{const r=await api('api/redeem',{account,code});if(r.success){$('code').value='';$('status').textContent=(r.message||'兑换成功')+(r.balance_after!=null?'\\n兑换后余额：'+r.balance_after:'')+(r.balance_delta!=null?'\\n余额变动：'+r.balance_delta:'')+(r.host_refresh==='notified'?'\\n宿主余额卡片已通知刷新':'')+(r.duplicate?'\\n这是之前提交的结果，没有再次兑换。':'');}else{if(r.ambiguous||r.do_not_retry){uncertain.add(account);$('code').value='';}$('status').textContent=(r.message||'兑换未完成')+(r.hint?'\\n'+r.hint:'')+(r.ambiguous?'\\n结果待核实：请点击「兑换历史」，不要重复提交。':'');}}catch(e){if(e.status>=400&&e.status<500){$('status').textContent=errorMessage(e)+'\\n本次兑换未提交，请处理提示后手动操作。';}else{uncertain.add(account);$('code').value='';$('status').textContent=e.message+'\\n提交结果待核实，请先查兑换历史。';}}finally{busy=false;controls();resize()}};
+$('lookup').onclick=async()=>{if(busy||$('lookup').disabled)return;busy=true;controls();try{const r=await api('api/history',{account:$('account').value});$('history').textContent=r.success?(r.items.length?r.items.map(x=>[x.code_masked,x.type,x.value,x.status,x.used_at].filter(v=>v!==null&&v!==undefined&&v!=='').join(' · ')).join('\\n'):'暂无兑换记录'):(r.message||'查询失败');}catch(e){$('history').textContent=errorMessage(e)}finally{busy=false;controls();resize()}};load();
+</script></html>`
+}
+
+async function bodyOf(req) {
+  let length = 0
+  const chunks = []
+  for await (const chunk of req) {
+    length += chunk.length
+    if (length > MAX_BODY) throw Object.assign(new Error("请求内容超过 8KiB"), { status: 413 })
+    chunks.push(chunk)
+  }
+  try {
+    const out = JSON.parse(Buffer.concat(chunks).toString("utf8"))
+    if (!out || typeof out !== "object" || Array.isArray(out)) throw new Error()
+    return out
+  } catch { throw Object.assign(new Error("请求必须是 JSON 对象"), { status: 400 }) }
+}
+
+// A durable claim is created before any upstream write. Crashed/partial claims stay blocked.
+// Only fixed state fields and numeric balances are persisted: no code, credential or upstream text.
+function submissionJournal(storeDir, inMemory) {
+  const memory = new Map()
+  const directory = !inMemory && join(storeDir || ".", "keyruo-ui-submissions")
+  const uncertain = { success: false, ambiguous: true, do_not_retry: true, message: "该兑换已有提交记录，结果待核实，请先查兑换历史，不要重复提交。" }
+  const duplicate = entry => entry?.state === "success"
+    ? { success: true, message: "此前兑换已成功，没有再次提交。", ...Object.fromEntries(["balance_after", "balance_delta"].filter(k => typeof entry[k] === "number" && Number.isFinite(entry[k])).map(k => [k, entry[k]])) }
+    : { ...uncertain }
+  return {
+    claim(hash) {
+      if (inMemory) {
+        if (memory.has(hash)) return duplicate(memory.get(hash))
+        memory.set(hash, { state: "pending" })
+        return null
+      }
+      let fd, opening = false
+      try {
+        mkdirSync(directory, { recursive: true })
+        opening = true
+        fd = openSync(join(directory, hash + ".json"), "wx", 0o600)
+        writeFileSync(fd, JSON.stringify({ state: "pending" }))
+        fsyncSync(fd)
+        return null
+      } catch (error) {
+        if (opening && fd === undefined && error.code === "EEXIST") {
+          let entry
+          try { entry = JSON.parse(readFileSync(join(directory, hash + ".json"), "utf8")) } catch {}
+          return duplicate(entry)
+        }
+        throw Object.assign(new Error("提交记录写入失败，本次兑换未提交，请检查插件存储目录。"), { status: 503 })
+      } finally { if (fd !== undefined) closeSync(fd) }
+    },
+    finish(hash, result) {
+      const definitiveFailure = result?.success === false && !result.ambiguous && !result.do_not_retry
+      const entry = { state: result?.success === true ? "success" : "uncertain" }
+      for (const key of ["balance_after", "balance_delta"]) if (typeof result?.[key] === "number" && Number.isFinite(result[key])) entry[key] = result[key]
+      if (inMemory) {
+        if (definitiveFailure) memory.delete(hash)
+        else memory.set(hash, entry)
+        return
+      }
+      const path = join(directory, hash + ".json")
+      if (definitiveFailure) { unlinkSync(path); return }
+      const temporary = path + "." + randomBytes(12).toString("hex") + ".tmp"
+      let fd
+      try {
+        fd = openSync(temporary, "wx", 0o600)
+        writeFileSync(fd, JSON.stringify(entry))
+        fsyncSync(fd)
+        closeSync(fd)
+        fd = undefined
+        renameSync(temporary, path)
+      } finally {
+        if (fd !== undefined) closeSync(fd)
+        try { unlinkSync(temporary) } catch {}
+      }
+    },
+  }
+}
+
+// tools: the existing createKeyRuoTools() result. readStore without storeDir is an in-memory test seam.
+export async function startRedeemUI({ port = 3499, tools, storeDir, readStore, version = VERSION, gatewayPort = 3425, refreshHost, followerIntervalMs = 1000 } = {}) {
+  const requestedPort = port === 0 ? 0 : uiPortOf(port)
+  if (!tools?.redeem_code?.execute || !tools?.redeem_history?.execute) throw new Error("KeyRuo UI 缺少兑换工具")
+  const storeIdentity = createHash("sha256").update(resolve(String(storeDir || ".")).toLowerCase()).digest("hex")
+  const token = randomBytes(32).toString("hex")
+  const pending = new Set()
+  const journal = submissionJournal(storeDir, !!readStore && !storeDir)
+  const accountID = (key) => createHash("sha256").update(key).digest("hex").slice(0, 16)
+  const load = () => {
+    const out = readStore ? { ok: true, store: readStore() } : readAuthStore(join(storeDir, "plugin-auth.json"))
+    if (!out.ok) throw Object.assign(new Error("账号文件读取失败，请检查登录状态"), { status: 503 })
+    return accountRecords(out.store)
+  }
+  const notifyRefresh = () => {
+    try {
+      if (typeof refreshHost === "function") {
+        Promise.resolve().then(() => refreshHost()).catch(() => {})
+        return "notified"
+      }
+      let lanKey
+      try { lanKey = JSON.parse(readFileSync(join(storeDir, "settings.json"), "utf8")).lanKey } catch { return "skipped" }
+      if (typeof lanKey !== "string" || !lanKey.trim()) return "skipped"
+      const port = uiPortOf(gatewayPort, 3425)
+      void fetch(`http://127.0.0.1:${port}/v1/magpie/quotas/refresh?provider=keyruo`, {
+        method: "POST", headers: { authorization: `Bearer ${lanKey}` }, signal: AbortSignal.timeout(6000),
+      }).then(r => r.body?.cancel()).catch(() => {})
+      return "notified"
+    } catch { return "skipped" }
+  }
+  const server = createServer(async (req, res) => {
+    const actualPort = server.address()?.port
+    const allowedHosts = new Set([`127.0.0.1:${actualPort}`, `localhost:${actualPort}`])
+    const headers = { "cache-control": "no-store", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer" }
+    const reply = (status, value, extra = {}) => {
+      if (!res.destroyed) { res.writeHead(status, { ...headers, "content-type": "application/json; charset=utf-8", ...extra }); res.end(JSON.stringify(value)) }
+    }
+    if (!allowedHosts.has(req.headers.host)) return reply(403, { message: "Host 不匹配" })
+    const path = new URL(req.url, `http://127.0.0.1:${actualPort}`).pathname
+    if (path === "/health" && req.method === "GET") return reply(200, { service: MARKER, version, storeIdentity })
+    if (path === "/" && req.method === "GET") {
+      res.writeHead(200, { ...headers, "content-type": "text/html; charset=utf-8", "content-security-policy": CSP })
+      return res.end(page(token))
+    }
+    if (!path.startsWith("/api/")) return reply(404, { message: "入口不存在" })
+    const origin = req.headers.origin
+    if (origin !== "null" && origin !== `http://127.0.0.1:${actualPort}` && origin !== `http://localhost:${actualPort}`) return reply(403, { message: "页面来源不匹配" })
+    const cors = { "access-control-allow-origin": origin, "vary": "Origin" }
+    if (req.method === "OPTIONS") return reply(204, null, { ...cors, "access-control-allow-methods": "GET, POST", "access-control-allow-headers": "content-type, x-keyruo-ui-token" })
+    const given = req.headers["x-keyruo-ui-token"]
+    if (typeof given !== "string" || !/^[0-9a-f]{64}$/.test(given) || !timingSafeEqual(Buffer.from(given), Buffer.from(token))) return reply(403, { message: "页面已过期，请重新打开 KeyRuo 编辑页" }, cors)
+    try {
+      if (path === "/api/accounts" && req.method === "GET") {
+        return reply(200, { accounts: load().map(({ key, auth }) => ({ id: accountID(key), label: String(auth?.metadata?.email || (auth?.accountId && !/^sk-|^Bearer |^eyJ/.test(String(auth.accountId)) ? auth.accountId : "") || `KeyRuo 账号 ${accountID(key).slice(0, 6)}`), panel: !!credentialOf(auth).token })) }, cors)
+      }
+      if (req.method !== "POST" || !["/api/redeem", "/api/history"].includes(path)) return reply(404, { message: "入口不存在" }, cors)
+      if (!String(req.headers["content-type"] || "").toLowerCase().startsWith("application/json")) return reply(415, { message: "请求必须使用 application/json" }, cors)
+      const args = await bodyOf(req)
+      const opaqueID = typeof args.account === "string" ? args.account : ""
+      const record = load().find(x => accountID(x.key) === opaqueID)
+      if (!opaqueID || !record) return reply(400, { message: "请明确选择当前存在的 KeyRuo 账号" }, cors)
+      const account = record.key
+      const publicResult = (result) => { const { accounts, ...rest } = result ?? {}; return { ...rest, account: opaqueID } }
+      const ctrl = new AbortController()
+      res.once("close", () => { if (!res.writableEnded) ctrl.abort() })
+      const ctx = { directory: storeDir, abort: ctrl.signal }
+      if (path === "/api/history") return reply(200, publicResult(await tools.redeem_history.execute({ account, limit: 10 }, ctx)), cors)
+      if (typeof args.code !== "string") return reply(400, { message: "兑换码必须是字符串" }, cors)
+      if (pending.has(account)) return reply(409, { message: "该账号正在兑换，请等待当前结果" }, cors)
+      const hash = createHash("sha256").update(JSON.stringify([account, args.code])).digest("hex")
+      const previous = journal.claim(hash)
+      if (previous) return reply(200, { ...publicResult(previous), duplicate: true }, cors)
+      pending.add(account)
+      try {
+        let result
+        try { result = await tools.redeem_code.execute({ account, code: args.code }, ctx) }
+        catch { result = { success: false, ambiguous: true, do_not_retry: true, message: "兑换处理意外结束，请先查兑换历史确认结果" } }
+        result = publicResult(result)
+        if (result.success) result.host_refresh = notifyRefresh()
+        try { journal.finish(hash, result) }
+        catch { /* Keep the original durable pending claim: persistence failure must never permit a retry. */ }
+        reply(200, result, cors)
+      } finally { pending.delete(account) }
+    } catch (error) { reply(error.status || 500, { message: error.status ? error.message : "兑换页面服务异常，请重新打开页面" }, cors) }
+  })
+  server.requestTimeout = 50_000
+  server.headersTimeout = 10_000
+  server.keepAliveTimeout = 1000
+  let closed = false, owned = false, watcher, inflight, closing
+  const interval = Number.isFinite(followerIntervalMs) && followerIntervalMs > 0
+    ? Math.min(2_147_483_647, Math.max(1, followerIntervalMs)) : 1000
+  const matches = r => r?.service === MARKER && r?.version === version && r?.storeIdentity === storeIdentity
+  const probe = () => fetch(`http://127.0.0.1:${requestedPort}/health`, { signal: AbortSignal.timeout(2000) })
+    .then(x => x.json()).catch(() => null)
+  const listen = () => new Promise((resolve, reject) => {
+    const cleanup = () => { server.off("error", failed); server.off("listening", listening) }
+    const failed = error => { cleanup(); reject(error) }
+    const listening = () => {
+      cleanup()
+      // Only a successful bind grants ownership; a matching health response never does.
+      owned = true
+      server.unref()
+      resolve()
+    }
+    server.once("error", failed)
+    try { server.listen(requestedPort, "127.0.0.1", listening) } catch (error) { failed(error) }
+  })
+  const close = () => {
+    if (closing) return closing
+    closed = true
+    clearTimeout(watcher)
+    closing = (async () => {
+      // A pending listen can succeed after close starts. Drain it before closing the listener.
+      await inflight
+      if (owned) await new Promise(resolve => { server.close(resolve); server.closeIdleConnections?.() })
+      owned = false
+    })()
+    return closing
+  }
+  const watch = () => {
+    if (closed || owned) return
+    watcher = setTimeout(() => {
+      if (closed || owned) return
+      inflight = (async () => {
+        try { await listen() }
+        catch (error) {
+          if (error.code !== "EADDRINUSE" || closed) return
+          const current = await probe()
+          // An unreadable/disappearing peer is inconclusive: retry bind, never infer ownership.
+          // A positively identified different service/version/store ends this follower.
+          if (!closed && (current === null || matches(current))) watch()
+        }
+      })()
+    }, interval)
+    watcher.unref()
+  }
+  let reused = false
+  try { await listen() }
+  catch (error) {
+    if (error.code !== "EADDRINUSE") throw error
+    if (!matches(await probe())) throw new Error(`KeyRuo 兑换端口 ${requestedPort} 已被其他服务或版本占用，请配置 uiPort`)
+    reused = true
+    watch()
+  }
+  return { port: reused ? requestedPort : server.address().port, reused, close }
+}

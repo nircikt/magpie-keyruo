@@ -19,7 +19,8 @@ import { createRelay } from "./src/relay.mjs"
 import { createCatalogReader } from "./src/catalog.mjs"
 import { errorResponse, asApiError, isAuthCode, isCreditCode, isModelCode } from "./src/errors.mjs"
 import { PANEL_BASE, PANEL_TIMEOUT_MS, classifyPanelError, panelSignIn } from "./src/panel.mjs"
-import { createKeyRuoTools } from "./src/tools.mjs"
+import { createKeyRuoTools, storeDirOf } from "./src/tools.mjs"
+import { startRedeemUI } from "./src/redeem-ui.mjs"
 import { maskCode, scrubCode } from "./src/mask.mjs"
 
 const VERSION = createRequire(import.meta.url)("./package.json").version
@@ -85,6 +86,22 @@ export const KeyRuoPlugin = async (input, options) => {
     ttfbMs: options?.ttfbMs,
     getHeaders: () => ({ "user-agent": USER_AGENT }),
   })
+
+  const tools = createKeyRuoTools({
+    fetchImpl, timeoutMs: panelTimeoutMs, deadlineMs: options?.panelDeadlineMs,
+    storeDir: options?.storeDir, readStore: options?.readStore, writeStore: options?.writeStore,
+  })
+  // Provider settings panel stays inside magpie; only the plugin host serves its loopback UI.
+  // No listener during imports, OpenCode loads, or ordinary unit tests.
+  let uiError = ""
+  if (input?.magpie && options?.ui !== false) {
+    try {
+      await startRedeemUI({ port: options?.uiPort ?? 3499, tools,
+        storeDir: options?.storeDir ?? storeDirOf(input?.directory), version: VERSION })
+    } catch (error) {
+      uiError = String(error?.message ?? "兑换面板启动失败")
+    }
+  }
 
   return {
     config: async (cfg) => {
@@ -284,17 +301,10 @@ export const KeyRuoPlugin = async (input, options) => {
 
     // tool 钩子：加进插件本身——同一工厂返回值里 tool 与 provider 并列（不建独立 tools 插件包，也不多导出函数）
     // redeem_code（非幂等，ambiguous 不重提）/ redeem_history（只读，脱敏）。
-    tool: createKeyRuoTools({
-      fetchImpl,
-      timeoutMs: panelTimeoutMs,
-      deadlineMs: options?.panelDeadlineMs,
-      storeDir: options?.storeDir,
-      readStore: options?.readStore,
-      writeStore: options?.writeStore,
-    }),
+    tool: tools,
 
     _internal: {
-      PROVIDER, BASE, PANEL_BASE, VERSION,
+      PROVIDER, BASE, PANEL_BASE, VERSION, uiError,
       modelsForConfig, modelsForProvider,
       maskCode, scrubCode, classifyPanelError,
     },
