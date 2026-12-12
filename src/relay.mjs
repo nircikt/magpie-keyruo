@@ -13,6 +13,8 @@
 //   O9  429 透传上游 Retry-After（鲁棒解析封顶 60，缺失回退 60）
 //   KR  TTFB 可注入（默认 75s）、SSE error-first + 仅"未终止残留"1MiB guard；
 //       200 错误信封/text/html 壳页归一；idle timeout 注入 OpenAI 形状错误 SSE + x-magpie 头。
+import { modelOfBody } from "./keys.mjs"
+import { isAbortError } from "./abort.mjs"
 import { ApiError, asApiError, errorResponse, errorResponseOf, retryAfterSeconds, isAuthCode, isCreditCode, isModelCode, CODES } from "./errors.mjs"
 
 // 既有实测平均 55.9s 是请求总耗时，未单独测量 TTFB，不能据此推断首字节时间。
@@ -301,7 +303,7 @@ async function streamWithWatchdog(res, signal) {
   })
   return new Response(stream, { status: res.status, statusText: res.statusText, headers })
 }
-export function createRelay({ fetchImpl, getAuth, tokenOf, getHeaders = () => ({}), ttfbMs = DEFAULT_TTFB_TIMEOUT_MS }) {
+export function createRelay({ fetchImpl, getAuth, tokenOf, resolveToken, resolveModels, getHeaders = () => ({}), ttfbMs = DEFAULT_TTFB_TIMEOUT_MS }) {
   const ttfbTimeoutMs = normTtfb(ttfbMs)
   // B1：TTFB 超时与外层取消共用一个 AbortController —— 超时会真正 abort 底层请求，
   // 第一次请求不会继续在上游跑（生成/计费）；abort 信号 promise 参与 race 保证 race 立即结束。
@@ -331,7 +333,7 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, getHeaders = () => ({
   }
 
   return async function relay(input, init) {
-    const token = tokenOf(await getAuth())
+    const auth = await getAuth()
     // W2：input 可能是 string / URL / Request。统一 new Request(input, init) 合并（init 覆盖 input）。
     let request
     try { request = new Request(input, init) } catch {
@@ -341,7 +343,32 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, getHeaders = () => ({
     const url = new URL(request.url)
     const path = url.pathname
     const method = request.method
+    if (method === "GET" && path.endsWith("/models") && resolveModels) {
+      let models
+      try { models = await resolveModels(auth, request.signal) }
+      catch (error) {
+        // D4：取消穿透——目录/钥匙解析阶段的取消保 499，不降级 503、不当上游错误。
+        if (isAbortError(error) || request.signal.aborted) return errorResponse(499, CODES.requestCancelled, "请求已取消")
+        throw error
+      }
+      if (request.signal.aborted) return errorResponse(499, CODES.requestCancelled, "请求已取消")
+      return Response.json({ object: "list", data: Object.entries(models).map(([id, m]) => ({ id, object: "model", display_name: m.name })) })
+    }
     const body = method === "GET" || method === "HEAD" ? undefined : await request.text()
+    const model = modelOfBody(body)
+    // D6：补全类端点缺 model 是客户端请求错误（400），不是「没有可用专线 key」（404）。
+    // 只在按模型路由的 relay（生产 loader 恒有 resolveToken）上把关；纯透传 relay 交上游判。
+    if (resolveToken && method !== "GET" && method !== "HEAD" && !path.endsWith("/models") &&
+        /\/(chat\/completions|completions|responses|messages)$/.test(path) && !model)
+      return errorResponse(400, CODES.invalidRequest, "请求体缺少 model 字段")
+    let token
+    try { token = resolveToken ? await resolveToken(auth, model, request.signal) : tokenOf(auth) }
+    catch (error) {
+      if (isAbortError(error) || request.signal.aborted) return errorResponse(499, CODES.requestCancelled, "请求已取消")
+      throw error
+    }
+    if (request.signal.aborted) return errorResponse(499, CODES.requestCancelled, "请求已取消")
+    if (!token) return errorResponse(404, CODES.modelUnavailable, "当前账号没有该模型的可用专线 key")
     const outbound = { method, headers: request.headers, body, signal: request.signal }
 
     let res

@@ -9,6 +9,7 @@
 // 自造/缺省 UA 会被上游 403 TM.00000001，所以调用方务必传 getHeaders。
 import { createHash } from "node:crypto"
 import { modelsForProvider } from "./provider.mjs"
+import { abortError, raceAbort } from "./abort.mjs"
 
 const OK_TTL = 10 * 60_000        // 成功缓存 10 分钟
 const FAIL_TTL = 30_000           // 失败缓存 30 秒（别每次请求都重试）
@@ -32,13 +33,17 @@ export function createCatalogReader({ fetchImpl, endpoint, parse, log = () => {}
     while (failures.size > MAX_ENTRIES) failures.delete(failures.keys().next().value)
   }
 
-  async function load(key, token) {
+  async function load(key, token, signal) {
+    if (signal?.aborted) throw abortError()
     const now = Date.now()
     const hit = cache.get(key)
     if (hit && now - hit.at < OK_TTL) return hit.models
     const failAt = failures.get(key)
     if (failAt && now - failAt < FAIL_TTL) return null      // 失败短 TTL 内直接兜底
-    if (inflight.has(key)) return inflight.get(key)
+    if (inflight.has(key)) return raceAbort(inflight.get(key), signal)
+    // D4：启动前已取消 = 零上游包；共享 fetch 只受自己的超时控制，
+    // 调用方取消只提前退出等待，不 abort 底层请求、不写失败缓存（防 inflight 取消污染）。
+    if (signal?.aborted) throw abortError()
 
     const p = (async () => {
       let timer
@@ -70,14 +75,36 @@ export function createCatalogReader({ fetchImpl, endpoint, parse, log = () => {}
       }
     })()
     inflight.set(key, p)
-    return p
+    return raceAbort(p, signal)
   }
 
   return {
-    async read(token, { force = false } = {}) {
+    // Only live directories establish ownership; a failed Claude key must not
+    // acquire the static GPT fallback. First matching key wins duplicate IDs.
+    async readMany(records, { force = false, signal } = {}) {
+      const models = Object.create(null)
+      const owners = new Map()
+      if (!records.length) return { models, owners }
+      const directories = await Promise.all(records.map(record => {
+        const key = hashKey(record.key)
+        if (force) { cache.delete(key); failures.delete(key) }
+        return load(key, record.key, signal)
+      }))
+      for (const [index, record] of records.entries()) {
+        const live = directories[index]
+        if (!live) continue
+        for (const [id, model] of Object.entries(live)) {
+          if (owners.has(id)) continue
+          owners.set(id, record.key)
+          models[id] = { ...model, ...(Number.isFinite(record.rate) ? { rate: record.rate } : {}) }
+        }
+      }
+      return { models: owners.size ? models : modelsForProvider(), owners }
+    },
+    async read(token, { force = false, signal } = {}) {
       const key = hashKey(token)
       if (force) { cache.delete(key); failures.delete(key) }
-      const live = await load(key, token)
+      const live = await load(key, token, signal)
       return live && Object.keys(live).length > 0 ? live : modelsForProvider()
     },
   }

@@ -121,7 +121,7 @@ test("P1-10: KeyRuoPlugin({ttfbMs}) injects short TTFB into loader.fetch -> 504"
     fetch: async () => { calls++; return new Promise(() => {}) },
   })
   const loader = await hooks.auth.loader(async () => ({ type: "api", key: "k" }))
-  const out = await loader.fetch("https://x/v1/chat/completions", { method: "POST", body: "{}" })
+  const out = await loader.fetch("https://x/v1/chat/completions", { method: "POST", body: '{"model":"fixture-model"}' })
   assert.equal(out.status, 504)
   assert.equal(calls, 1)
 })

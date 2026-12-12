@@ -460,8 +460,15 @@ export function listOf(data) {
 export const SK_KEY_RE = /^sk-[A-Za-z0-9_-]{16,}$/
 
 export function pickApiKey(data) {
+  return pickApiKeys(data)[0]?.key ?? ""
+}
+
+// 一个账号可能有多把分组 key（claude专线 / gpt专线），每把只暴露本组模型。
+// 只取第一把会让卡片永远只有一种模型，所以登录时把全部可用 key 都收进 metadata.apiKeys。
+export function pickApiKeys(data) {
   const list = listOf(data).filter((item) => item && typeof item === "object")
-  // 第一条「active 且 key 形状合法」的条目；active 但值缺失/脱敏时继续往后找。
+  const out = []
+  const seen = new Set()
   for (const item of list) {
     const status = String(item.status ?? item.state ?? "").trim().toLowerCase()
     if (["disabled", "inactive", "revoked", "deleted", "expired"].includes(status)) continue
@@ -469,21 +476,38 @@ export function pickApiKey(data) {
     const value = item.key ?? item.api_key ?? item.apiKey ?? item.token ?? item.value ?? item.secret
     if (typeof value !== "string") continue
     const key = value.trim()
-    if (!key || key.includes("*") || !SK_KEY_RE.test(key)) continue
-    return key
+    if (!key || key.includes("*") || !SK_KEY_RE.test(key) || seen.has(key)) continue
+    seen.add(key)
+    const group = item.group && typeof item.group === "object" ? item.group : {}
+    const rate = numOrNull(group.rate_multiplier ?? item.rate_multiplier)
+    out.push({
+      key,
+      name: typeof item.name === "string" ? item.name.trim().slice(0, 120) : "",
+      groupId: numOrNull(group.id ?? item.group_id),
+      groupName: typeof group.name === "string" ? group.name.trim().slice(0, 120) : "",
+      platform: typeof group.platform === "string" ? group.platform.trim().toLowerCase() : "",
+      rate: Number.isFinite(rate) ? rate : null,
+    })
   }
-  return ""
+  return out
 }
 
 export async function fetchApiKeys({ token, ua, fetchImpl, signal, timeoutMs, panelBase = PANEL_BASE } = {}) {
   const result = await panelRequest({ path: "/api/v1/keys", method: "GET", token, ua, fetchImpl, signal, timeoutMs, panelBase })
-  const failure = failureOf(result)
+  const data = result.json?.data
+  const hasList = Array.isArray(data) || (data && typeof data === "object" &&
+    ["items", "keys", "list", "records", "results"].some(k => Array.isArray(data[k])))
+  let failure = failureOf(result)
+  // Empty GET lists are authoritative in every accepted shape (bare [] and {items:[]}
+  // alike); redemption's non-empty-data gate is unchanged.
+  if (failure?.code === "EMPTY_DATA" && hasList) failure = null
+  if (!failure && !hasList) failure = { kind: "bad_body", message: "API key 列表结构异常", httpStatus: result.httpStatus }
   if (failure) {
     if (failure.aborted) return { ok: false, aborted: true, failure: { error_category: "INVALID", code: "CANCELLED", message: "请求已取消", http_status: null, retryable: false }, message: "请求已取消", key: "" }
     const cls = classifyPanelError(failure, { method: "GET" })
     return { ok: false, failure: cls, message: cls.message || cls.hint || "读取 API key 列表失败", key: "" }
   }
-  return { ok: true, key: pickApiKey(result.json?.data ?? result.json), count: listOf(result.json?.data ?? result.json).length }
+  return { ok: true, key: pickApiKey(result.json?.data ?? result.json), keys: pickApiKeys(result.json?.data ?? result.json), count: listOf(result.json?.data ?? result.json).length }
 }
 
 // POST 兑换（非幂等，调用方负责决定是否重发）。code 原样发送。
@@ -549,6 +573,9 @@ export async function panelSignIn({ inputs, fetchImpl, signal, timeoutMs, panelB
     metadata: {
       email,
       name: String(user.name ?? user.username ?? user.nickname ?? "").slice(0, 120),
+      // 全部分组 key（claude专线 / gpt专线 …）：目录按 key 并集，聊天按模型归属选 key。
+      // 与 key 同等敏感，只进宿主凭据文件，不进日志/页面/工具返回值。
+      apiKeys: keys.keys,
       panelToken: login.accessToken,
       panelRefresh: login.refreshToken,
       panelExpiresAt: login.expiresAt,

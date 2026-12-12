@@ -15,6 +15,8 @@ import {
   modelsForConfig, modelsForProvider, modelEntry, MODEL_DEFS,
 } from "./src/provider.mjs"
 import { tokenOf } from "./src/auth.mjs"
+import { createKeyDirectory } from "./src/key-directory.mjs"
+import { chooseKey } from "./src/keys.mjs"
 import { createRelay } from "./src/relay.mjs"
 import { createCatalogReader } from "./src/catalog.mjs"
 import { errorResponse, asApiError, isAuthCode, isCreditCode, isModelCode } from "./src/errors.mjs"
@@ -79,10 +81,21 @@ export const KeyRuoPlugin = async (input, options) => {
     getHeaders: () => ({ "user-agent": USER_AGENT }),   // 与 relay 共用一套公共头，UA 只在上方一处
   })
 
+  const resolveKeys = createKeyDirectory({ fetchImpl, timeoutMs: panelTimeoutMs, log,
+    storeDir: options?.storeDir ?? (input?.magpie ? storeDirOf(input.directory) : undefined) })
   const makeRelay = (getAuth) => createRelay({
     fetchImpl,
     getAuth,
     tokenOf,
+    // D4：宿主取消信号全链穿透（key 列表 GET 与目录 GET 都在启动前检查取消）。
+    resolveModels: async (auth, signal) => (await catalog.readMany(await resolveKeys(auth, { signal }), { signal })).models,
+    resolveToken: async (auth, model, signal) => {
+      const records = await resolveKeys(auth, { signal })
+      if (!records.length) return ""
+      if (records.length === 1 && !records[0].platform) return records[0].key
+      const { owners } = await catalog.readMany(records, { signal })
+      return chooseKey(records, model, owners.get(model))
+    },
     ttfbMs: options?.ttfbMs,
     getHeaders: () => ({ "user-agent": USER_AGENT }),
   })
@@ -291,8 +304,8 @@ export const KeyRuoPlugin = async (input, options) => {
         // 同 usage：`{ auth } = {}` 兜不住 null 第二参
         const auth = ctx?.auth
         if (auth && tokenOf(auth)) {
-          // catalog.read 内部已有静态兜底（live 为 null/空时返回 modelsForProvider），无需双重判断
-          return catalog.read(tokenOf(auth))
+          const records = await resolveKeys(auth)
+          return (await catalog.readMany(records)).models
         }
         // 回退必须用动态形态（顶层 toolcall）；provider.models 是 config 静态形态（tool_call），别直接返回
         return modelsForProvider()

@@ -1,0 +1,119 @@
+import { createHash, randomUUID } from "node:crypto"
+import { mkdirSync, readFileSync, writeFileSync, renameSync, rmSync, readdirSync, statSync } from "node:fs"
+import { join } from "node:path"
+import { apiKeyRecords } from "./keys.mjs"
+import { tokenOf } from "./auth.mjs"
+import { fetchApiKeys, PANEL_UA } from "./panel.mjs"
+import { storedSession, generationOf } from "./panel-store.mjs"
+import { abortError, raceAbort } from "./abort.mjs"
+
+const sha256 = (v) => createHash("sha256").update(String(v ?? "")).digest("hex")
+const ACCT_PREFIX = "keyruo-keys-acct-"
+const LEGACY_RE = /^keyruo-keys-[0-9a-f]{64}\.json$/
+const ACCT_RE = /^keyruo-keys-acct-[0-9a-f]{64}\.json$/
+
+// Read-only hydration for accounts saved before multi-group support. No host
+// credential writes and no independent refresh-token consumer. New logins carry
+// the full key list in metadata and continue working after the panel JWT expires.
+// D3: one stable snapshot file per account (accountId hash); the login generation
+// lives inside the file, so re-login overwrites instead of orphaning plaintext keys.
+// D4: callers may cancel via signal; a cancel never aborts the shared fetch nor
+// writes the failure cache — other waiters keep their result.
+export function createKeyDirectory({ fetchImpl, timeoutMs, storeDir, log = () => {} }) {
+  const cache = new Map()
+  const pending = new Map()
+  const modeWarned = new Set()
+  return async function resolve(auth, { signal } = {}) {
+    if (signal?.aborted) throw abortError()
+    const primary = tokenOf(auth)
+    const fallback = apiKeyRecords(auth)
+    // Legacy/raw API-key integrations may use a token without the panel's sk format.
+    if (!fallback.length && primary) fallback.push({ key: primary })
+    let credential = { token: auth?.metadata?.panelToken,
+      ua: auth?.metadata?.panelUa || PANEL_UA, expiresAt: auth?.metadata?.panelExpiresAt }
+    let activeAccounts = null
+    if (storeDir && credential.token) {
+      try {
+        const hostFile = join(storeDir, "plugin-auth.json")
+        const host = JSON.parse(readFileSync(hostFile, "utf8"))
+        const entries = Object.keys(host).filter(k => k === "keyruo" || k.startsWith("keyruo#"))
+        activeAccounts = new Set(entries.map(k => sha256(host[k]?.accountId || tokenOf(host[k]) || "")))
+        const account = entries.find(k => tokenOf(host[k]) === primary && generationOf(host[k]) === generationOf(auth))
+        if (account) credential = storedSession(hostFile, account, generationOf(auth), credential)
+      } catch { /* retain original session; never independently consume a refresh token */ }
+    }
+    const panelToken = credential.token
+    if (!panelToken) return fallback
+    const identity = sha256(JSON.stringify([
+      primary, auth?.metadata?.panelToken, auth?.metadata?.panelLoginAt, auth?.metadata?.apiKeys,
+    ]))
+    const hit = cache.get(identity)
+    if (hit && Date.now() < hit.until && hit.panelToken === panelToken) return hit.records
+    if (pending.has(identity)) return raceAbort(pending.get(identity), signal)
+    // Zero upstream packets when the caller already cancelled before the fetch starts.
+    if (signal?.aborted) throw abortError()
+    // Stable per-account filename; generation checked inside, never in the name.
+    const acctHash = sha256(auth?.accountId || primary || "")
+    const file = storeDir ? join(storeDir, `${ACCT_PREFIX}${acctHash}.json`) : ""
+    let saved
+    if (file) {
+      try {
+        const data = JSON.parse(readFileSync(file, "utf8"))
+        if (data.identity === identity && Array.isArray(data.keys))
+          saved = apiKeyRecords({ metadata: { apiKeys: data.keys } })
+      } catch { /* absent/corrupt snapshot never overwrites host credentials */ }
+    }
+    const work = (async () => {
+      const expired = Number.isFinite(credential.expiresAt) && credential.expiresAt > 0 && credential.expiresAt <= Date.now()
+      const result = expired ? { ok: false } : await fetchApiKeys({ token: panelToken,
+        ua: credential.ua, fetchImpl, timeoutMs })
+      // An authoritative successful list replaces stale keys, it is not appended.
+      // Preserve the primary order only when it is still an active list member.
+      const records = result.ok
+        ? apiKeyRecords({ key: result.keys.some(r => r.key === primary) ? primary : "",
+            metadata: { apiKeys: result.keys } })
+        : (hit?.records ?? saved ?? fallback)
+      if (result.ok && file) {
+        const tmp = `${file}.tmp-${randomUUID()}`
+        try {
+          mkdirSync(storeDir, { recursive: true })
+          writeFileSync(tmp, JSON.stringify({ identity, keys: records }), { mode: 0o600 })
+          renameSync(tmp, file)
+        } catch { /* best effort snapshot; live response remains authoritative */ }
+        finally { try { rmSync(tmp, { force: true }) } catch {} }
+        // Windows ignores 0600; report honestly instead of pretending it worked (AE15).
+        try {
+          if ((statSync(file).mode & 0o077) && !modeWarned.has(file)) {
+            modeWarned.add(file)
+            log(`key snapshot readable by other users on this platform: ${file}`)
+          }
+        } catch { /* stat failure never breaks hydration */ }
+        // Best-effort hygiene: remove legacy generation-named snapshots holding this
+        // account's keys, and acct snapshots of accounts deleted from the host file.
+        try {
+          const mine = new Set(records.map(r => r.key))
+          for (const name of readdirSync(storeDir)) {
+            const full = join(storeDir, name)
+            if (LEGACY_RE.test(name)) {
+              try {
+                const data = JSON.parse(readFileSync(full, "utf8"))
+                if (Array.isArray(data?.keys) && data.keys.some(r => mine.has(r?.key))) rmSync(full, { force: true })
+              } catch { /* unreadable legacy file is left for the user */ }
+            } else if (activeAccounts && ACCT_RE.test(name)) {
+              const h = name.slice(ACCT_PREFIX.length, -".json".length)
+              if (h !== acctHash && !activeAccounts.has(h)) rmSync(full, { force: true })
+            }
+          }
+        } catch { /* directory scan is best effort */ }
+      }
+      cache.set(identity, { records, panelToken, until: Date.now() + (result.ok || expired ? 600_000 : 30_000) })
+      while (cache.size > 64) cache.delete(cache.keys().next().value)
+      return records
+    })()
+    pending.set(identity, work)
+    // Delete the inflight entry when the work settles, not when a caller cancels:
+    // a cancelled waiter must not break dedupe for the next caller.
+    Promise.resolve(work).catch(() => {}).finally(() => pending.delete(identity))
+    return raceAbort(work, signal)
+  }
+}
