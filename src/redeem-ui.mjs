@@ -19,28 +19,29 @@ export function uiPortOf(value, fallback = 3499) {
   return n
 }
 const jsonEscape = (value) => JSON.stringify(value).replace(/</g, "\\u003c")
+const UI_STYLE = readFileSync(new URL("../ui/redeem.css", import.meta.url), "utf8")
 
 function page(token) {
   return `<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>KeyRuo 兑换码</title>
-<style>:root{color-scheme:light dark}*{box-sizing:border-box}body{margin:0;padding:8px;font:13px/1.5 system-ui,sans-serif;color:CanvasText;background:Canvas}label{display:block;margin:7px 0}select,input{width:100%;padding:8px;border:1px solid GrayText;border-radius:6px;background:Field;color:FieldText}button{padding:7px 14px;border:1px solid GrayText;border-radius:6px;cursor:pointer}button:disabled{opacity:.5;cursor:default}.bar{display:flex;gap:8px;margin-top:10px}.note{opacity:.7;font-size:12px}#status{white-space:pre-wrap;overflow-wrap:anywhere;margin:10px 0}#history{max-height:140px;overflow:auto;white-space:pre-wrap;font-size:12px}h3{margin:0;font-size:14px}</style>
-<h3>兑换到 KeyRuo 面板账号</h3><label>目标账号<select id="account" aria-label="目标账号"><option value="">正在读取…</option></select></label><div id="hint" class="note"></div>
+<style>${UI_STYLE}</style>
+<body><label>兑换至<select id="account" aria-label="目标账号"><option value="">正在读取…</option></select></label><div id="hint" class="note"></div>
 <label>兑换码<input id="code" type="password" autocomplete="off" spellcheck="false" maxlength="${MAX_CODE_LENGTH}" placeholder="粘贴兑换码，不是 sk API key"></label>
 <div class="bar"><button id="redeem" type="button" disabled>确认兑换</button><button id="lookup" type="button" disabled>兑换历史</button><button id="reload" type="button">重新载入</button></div>
-<p id="status" role="status" aria-live="polite"></p><pre id="history"></pre><p class="note">仅提交到上方明确选中的账号。结果待核实时先查历史，不重复提交。</p>
+<p id="status" role="status" aria-live="polite"></p><div id="history" role="status" aria-live="polite"></div><p class="note footnote">兑换后余额自动更新 · 结果待核实时，请先查历史</p>
 <script>
 const TOKEN=${jsonEscape(token)};
 const $=id=>document.getElementById(id);let busy=false, ready=false;const uncertain=new Set();
-const resize=()=>parent.postMessage({magpie:1,method:'size',params:{height:Math.min(620,Math.max(340,document.documentElement.scrollHeight))}},'*');
+const resize=()=>parent.postMessage({magpie:1,method:'size',params:{height:Math.min(560,Math.max(180,Math.ceil(document.body.getBoundingClientRect().height)))}},'*');
 new ResizeObserver(resize).observe(document.body);resize();
 function controls(){const a=$('account').value;$('redeem').disabled=busy||!ready||!a||!$('code').value.trim()||uncertain.has(a);$('lookup').disabled=busy||!ready||!a;$('account').disabled=busy;$('code').disabled=busy;$('reload').disabled=busy;}
 const errorMessage=e=>e.status===403?'页面已更新，请点击「重新载入」后重新选择账号。':e.message;
 $('reload').onclick=()=>{if(!busy)location.reload();};
 async function api(path,body){const r=await fetch(new URL(path,location.href),{method:body?'POST':'GET',headers:{'x-keyruo-ui-token':TOKEN,...(body?{'content-type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})});let out;try{out=await r.json();}catch(e){if(r.ok)throw e;}if(!r.ok)throw Object.assign(new Error(out?.message||'请求失败'),{status:r.status});return out;}
-async function load(){try{const r=await api('api/accounts');$('account').replaceChildren();const first=document.createElement('option');first.value='';first.textContent='请选择目标账号';$('account').append(first);for(const a of r.accounts){const o=document.createElement('option');o.value=a.id;o.textContent=a.label+(a.panel?'':'（请先用面板账号登录）');o.disabled=!a.panel;$('account').append(o)}ready=true;$('hint').textContent=r.accounts.length?'账号选择只影响本次兑换。':'请先在 KeyRuo 登录方式中选择「面板账号（邮箱+密码）」。';}catch(e){$('status').textContent=errorMessage(e)}controls();resize();}
+async function load(){try{const r=await api('api/accounts');$('account').replaceChildren();const first=document.createElement('option');first.value='';first.textContent='请选择目标账号';$('account').append(first);for(const a of r.accounts){const o=document.createElement('option');o.value=a.id;o.textContent=a.label+(a.panel?'':'（请先用面板账号登录）');o.disabled=!a.panel;$('account').append(o)}ready=true;$('hint').textContent=r.accounts.length?'':'请先在 KeyRuo 登录方式中选择「面板账号（邮箱+密码）」。';}catch(e){$('status').textContent=errorMessage(e)}controls();resize();}
 $('code').oninput=controls;$('account').onchange=()=>{controls();$('status').textContent=uncertain.has($('account').value)?'这个账号有待核实的提交，请先查看兑换历史。':'';};
 $('redeem').onclick=async()=>{if(busy||$('redeem').disabled)return;const account=$('account').value,code=$('code').value;busy=true;controls();$('status').textContent='正在兑换，请勿重复提交…';try{const r=await api('api/redeem',{account,code});if(r.success){$('code').value='';$('status').textContent=(r.message||'兑换成功')+(r.balance_after!=null?'\\n兑换后余额：'+r.balance_after:'')+(r.balance_delta!=null?'\\n余额变动：'+r.balance_delta:'')+(r.host_refresh==='notified'?'\\n宿主余额卡片已通知刷新':'')+(r.duplicate?'\\n这是之前提交的结果，没有再次兑换。':'');}else{if(r.ambiguous||r.do_not_retry){uncertain.add(account);$('code').value='';}$('status').textContent=(r.message||'兑换未完成')+(r.hint?'\\n'+r.hint:'')+(r.ambiguous?'\\n结果待核实：请点击「兑换历史」，不要重复提交。':'');}}catch(e){if(e.status>=400&&e.status<500){$('status').textContent=errorMessage(e)+'\\n本次兑换未提交，请处理提示后手动操作。';}else{uncertain.add(account);$('code').value='';$('status').textContent=e.message+'\\n提交结果待核实，请先查兑换历史。';}}finally{busy=false;controls();resize()}};
-$('lookup').onclick=async()=>{if(busy||$('lookup').disabled)return;busy=true;controls();try{const r=await api('api/history',{account:$('account').value});$('history').textContent=r.success?(r.items.length?r.items.map(x=>[x.code_masked,x.type,x.value,x.status,x.used_at].filter(v=>v!==null&&v!==undefined&&v!=='').join(' · ')).join('\\n'):'暂无兑换记录'):(r.message||'查询失败');}catch(e){$('history').textContent=errorMessage(e)}finally{busy=false;controls();resize()}};load();
-</script></html>`
+$('lookup').onclick=async()=>{if(busy||$('lookup').disabled)return;busy=true;controls();try{const r=await api('api/history',{account:$('account').value});$('history').textContent=r.success?(r.items.length?r.items.map(x=>[x.code_masked,x.type==='balance'?'余额':x.type,x.value,x.status==='used'?'已兑换':x.status,x.used_at?String(x.used_at).replace('T',' ').slice(0,16):''].filter(v=>v!==null&&v!==undefined&&v!=='').join(' · ')).join('\\n'):'暂无兑换记录'):(r.message||'查询失败');}catch(e){$('history').textContent=errorMessage(e)}finally{busy=false;controls();resize()}};load();
+</script></body></html>`
 }
 
 async function bodyOf(req) {

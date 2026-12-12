@@ -15,7 +15,7 @@
     button.disabled = false
     button.onclick = () => {
       button.disabled = true
-      parent.postMessage({ magpie: 1, method: "size", params: { height: 420 } }, "*")
+      parent.postMessage({ magpie: 1, method: "size", params: { height: 260 } }, "*")
       location.replace(`http://localhost:${port}/`)
     }
   } catch (error) { status.textContent = String(error?.message || error) }

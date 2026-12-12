@@ -66,7 +66,7 @@ test("UI integration: published files include both panel assets and local servic
     const clean = entry.replace(/^\.\//, "").replace(/\/$/, "")
     return clean === file || file.startsWith(`${clean}/`)
   })
-  for (const path of ["index.mjs", "src/redeem-ui.mjs", "ui/redeem.html", "ui/redeem.js"]) {
+  for (const path of ["index.mjs", "src/redeem-ui.mjs", "ui/redeem.html", "ui/redeem.js", "ui/redeem.css"]) {
     assert.ok(included(path), `${path} must be included in npm files`)
     await access(new URL(path, root))
   }

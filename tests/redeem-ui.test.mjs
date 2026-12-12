@@ -31,6 +31,15 @@ test("port validation and default", () => {
   assert.equal(uiPortOf("12345"), 12345)
   for (const v of [0, -1, 65536, 1.5, "no", true, false, [], [3499], " "]) assert.throws(() => uiPortOf(v))
 })
+test("panel inherits native typography, compact height, and hides empty output", async t => {
+  const f = await fixture(t)
+  assert.match(f.html, /Segoe UI Variable Text/)
+  assert.match(f.html, /button,input,select\{font:inherit/)
+  assert.match(f.html, /#status:empty,#history:empty\{display:none\}/)
+  assert.match(f.html, /document\.body\.getBoundingClientRect/)
+  assert.doesNotMatch(f.html, /<h3>|<pre|Math\.max\(340/)
+})
+
 test("page policy and account list never expose credentials", async t => {
   const f = await fixture(t)
   assert.match(f.response.headers.get("content-security-policy"), /frame-ancestors wails:/)
@@ -47,7 +56,7 @@ async function runPage(html, fetchImpl, base = "http://localhost:3499/") {
   let reloads = 0
   const script = new Script(/<script>([\s\S]*?)<\/script>/.exec(html)[1])
   await script.runInNewContext({
-    document: { getElementById: id => elements[id], createElement: () => ({}), body: {}, documentElement: { scrollHeight: 400 } },
+    document: { getElementById: id => elements[id], createElement: () => ({}), body: { getBoundingClientRect: () => ({ height: 240 }) }, documentElement: { scrollHeight: 400 } },
     parent: { postMessage() {} }, ResizeObserver: class { observe() {} }, URL,
     location: { href: base, reload() { reloads++ } }, fetch: fetchImpl,
   })
