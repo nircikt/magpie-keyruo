@@ -1,0 +1,61 @@
+// provider 事实与模型工厂 —— 不放协议细节
+// 修复记录：
+//   B9  def.output 恒为【token 上限数字】；模态能力只走 def.outputCaps / def.outputModalities。
+//       原先 def.output 一个字段两种语义，模态对象会污染 limit.output（P5 探针实测）。
+//   B10 cost 契约形状是 {input,output,...} 对象；free 给全零对象而非标量 0。
+//   P3  删除 apiId 旧别名（全新模板无旧调用方）、OUT_TEXT 与 TEXT_ONLY 合一。
+import { createRequire } from "node:module"
+
+export const PROVIDER = "keyruo"
+export const PROVIDER_NAME = "KeyRuo"       // 只是本插件的 JS 常量，不是 magpie 契约；改名时与 package.json magpie.name 同步
+export const BASE = "https://api.keyruo.com/v1"
+export const SDK = "@ai-sdk/openai-compatible"
+// F4/G11：图标从 package.json 读，与 magpie.icon 保持一处真源
+export const ICON = createRequire(import.meta.url)("../package.json").magpie.icon
+
+// capabilities.input/output 五类布尔；只写 {text:true} 不算厂商表态，会被 models.dev 投票误判
+export const TEXT_ONLY = { text: true, image: false, audio: false, video: false, pdf: false }
+
+// 静态兜底模型（动态目录拉不到时用）
+// def.id = 上游真正接受的 id；外层 key（展示 id）可与之一致或不同
+export const MODEL_DEFS = [
+  { id: "keyruo-auto", name: "KeyRuo Auto", context: 200000, output: 32000, reasoning: false, free: false, rate: 1 },
+]
+
+// 统一产模型条目：静态(config)与动态(provider.models)共用，避免两处字段漂移。
+// F4：上游 id 用 api.id 表达（0.1.5560 契约）。
+// G8：顶层工具字段按位置选 toolcall(动态)/tool_call(静态)；capabilities 内恒为 toolcall。
+export function modelEntry(def, { dynamic = false } = {}) {
+  const topToolKey = dynamic ? "toolcall" : "tool_call"
+  const upstreamId = def.upstreamId ?? def.id
+  // B9：limit 只认数字；模态对象进不来
+  const contextLimit = typeof def.context === "number" ? def.context : 200000
+  const outputLimit = typeof def.output === "number" ? def.output : (def.outputLimit ?? 32000)
+  return {
+    id: def.id,
+    name: def.name ?? def.id,
+    api: { id: upstreamId, url: def.url ?? BASE, npm: SDK },
+    status: "active",
+    limit: { context: contextLimit, output: outputLimit },
+    [topToolKey]: def.toolcall ?? true,
+    attachment: def.attachment ?? false,
+    free: def.free === true,               // 只认厂商声明，不从 rate 反推
+    rate: def.rate,
+    // B10：契约形状 cost:{input,output,...}；free 给全零对象，非 free 无数据整个省略
+    cost: def.free ? { input: 0, output: 0 } : def.cost,
+    capabilities: {
+      reasoning: def.reasoning ?? false,
+      attachment: def.attachment ?? false,
+      toolcall: def.toolcall ?? true,      // capabilities 内恒为 toolcall
+      input: { ...TEXT_ONLY, ...(def.inputCaps ?? def.input ?? {}) },
+      output: { ...TEXT_ONLY, ...(def.outputCaps ?? {}) },
+    },
+    modalities: def.modalities ?? {
+      input: def.inputModalities ?? ["text"],
+      output: def.outputModalities ?? ["text"],
+    },
+  }
+}
+
+export const modelsForConfig = () => Object.fromEntries(MODEL_DEFS.map((d) => [d.id, modelEntry(d)]))
+export const modelsForProvider = () => Object.fromEntries(MODEL_DEFS.map((d) => [d.id, modelEntry(d, { dynamic: true })]))

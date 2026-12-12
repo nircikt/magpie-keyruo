@@ -1,0 +1,93 @@
+// 统一错误层 —— 所有错误映射只在这里做
+// ⚠ 铁律：模型级错误用 403/404（只搁置该模型）；401 只给精确认证失败（invalid_token/invalid_grant + HTTP 401）
+// ⚠ 不要用宽泛正则（token/expired/sign-in）判 401 —— "model requires premium token" 是模型级错误；
+//   401 默认标记整账号并 failover，错误分类错了就是灾难。
+
+export const CODES = {
+  signInRequired: "sign_in_required",
+  sessionExpired: "session_expired",
+  rateLimited: "rate_limited",
+  concurrent: "concurrent",
+  adsRequired: "ads_required",
+  modelUnavailable: "model_unavailable",
+  upstream: "upstream_error",
+  invalidRequest: "invalid_request",
+  requestCancelled: "request_cancelled",
+}
+
+// O9：429 Retry-After 鲁棒解析——数字秒透传封顶 60；非数字才试 HTTP-date 按瞬时换算 clamp[1,60]；
+// 缺失/0/负/非法回退默认 60。数字串只走数字分支，绝不进 Date.parse（V8 会把 "0"/"-3" 当过去日期）。
+export function retryAfterSeconds(value, nowMs = Date.now()) {
+  const s = String(value ?? "").trim()
+  if (s !== "") {
+    if (/^\d+(?:\.\d+)?$/.test(s)) {
+      const n = Number(s)
+      if (n > 0) return Math.min(60, Math.max(1, Math.round(n)))
+    } else if (/[A-Za-z]{3}/.test(s)) {
+      const t = Date.parse(s)
+      if (Number.isFinite(t)) {
+        const sec = Math.ceil((t - nowMs) / 1000)
+        if (sec > 0) return Math.min(60, Math.max(1, sec))
+      }
+    }
+  }
+  return 60
+}
+
+export class ApiError extends Error {
+  constructor(status, code, message, extra = {}) {
+    super(message || code)
+    this.status = status
+    this.code = code
+    Object.assign(this, extra)
+  }
+}
+
+// OpenAI 形状错误体（供 loader.fetch 在失败时返回）
+// status 必须是 4xx/5xx；429 要带 retry-after；402 欠费转成 429（见 F2/G14）
+export function errorResponse(status, code, message, headers = {}) {
+  const safe = status >= 400 && status < 600 ? status : 502
+  return new Response(
+    JSON.stringify({ error: { message: message || code, type: "api_error", code, status: safe } }),
+    { status: safe, headers: { "content-type": "application/json", ...headers } },
+  )
+}
+
+// 厂商"模型级"错误码白名单 —— 命中即 404，只搁置该模型，绝不动账号
+// ⚠ model_requires_credits 不在此列：它是额度/积分不足，要走下面的 CREDIT→429 换号（freepi relay 实测）
+const MODEL_ONLY = /model_not_found|model_unavailable|not_entitled|model_not_support|unsupported_model|模型不存在|模型不支持|无权限.*模型/i
+// 真正的"账号级认证失败"码 —— 必须是精确码，且通常来自认证端点
+const AUTH_FAIL = /invalid_token|invalid_grant|unauthorized|authentication_failed|token已失效|登录已过期/i
+// 欠费/额度 —— 转成 429 + retry-after，让宿主换号，文案含 creditWords+brokeWords
+// B6：收窄为精确额度码。裸词 insufficient/credit/balance 会命中 OAuth 权限码
+//   （insufficient_scope / credit_check_passed），把权限错误判成 429 → 宿主无限换号（换 100 个号也一样）。
+const CREDIT = /insufficient_(?:balance|credit|quota|funds)|quota_exceeded|rate_limit|balance_(?:exhausted|depleted|low|insufficient)|model_requires_credits|积分不足|欠费|余额不足|次数用完/i
+
+// 先模型级、后账号级、再额度、最后服务端错误
+// opts.retryAfter：上游 Retry-After 头经 retryAfterSeconds() 归一后的秒数（O9）；缺省回退 60
+export function asApiError(status, payload, { retryAfter } = {}) {
+  const code = String(payload?.code ?? payload?.error?.code ?? payload?.error_code ?? "")
+  const msg = String(payload?.message ?? payload?.error?.message ?? payload?.error_msg ?? "")
+
+  if (MODEL_ONLY.test(code) || MODEL_ONLY.test(msg))
+    return new ApiError(404, CODES.modelUnavailable, msg || "模型不可用")
+
+  if (AUTH_FAIL.test(code) && status === 401)
+    return new ApiError(401, CODES.sessionExpired, msg || "登录失效")
+
+  if (status === 402 || CREDIT.test(code) || CREDIT.test(msg) || status === 429)
+    return new ApiError(429, CODES.rateLimited, msg || "额度或限流", { retryAfter: retryAfter ?? 60 })
+
+  if (/concurrent/i.test(code)) return new ApiError(429, CODES.concurrent, msg || "并发超限", { retryAfter: 1 })
+  if (/ads_required/i.test(code)) return new ApiError(403, CODES.adsRequired, msg || "需要完成广告")
+
+  if (status >= 500) return new ApiError(status, CODES.upstream, msg || "上游错误")
+  return new ApiError(status || 502, code || CODES.invalidRequest, msg || "请求失败")
+}
+
+// 把 ApiError 转成 Response（429 自动带 retry-after）
+// P3：upstreamFailure() 已删除（全模板零调用的死导出）
+export function errorResponseOf(error) {
+  const headers = error.retryAfter ? { "retry-after": String(error.retryAfter) } : {}
+  return errorResponse(error.status, error.code, error.message, headers)
+}

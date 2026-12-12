@@ -1,0 +1,19 @@
+{
+  "name": "magpie-keyruo",
+  "version": "0.1.0",
+  "description": "Production-grade magpie provider plugin skeleton",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": "./index.mjs",
+  "license": "MIT",
+  "engines": { "node": "^22.19.0 || >=24.0.0" },
+  "files": ["index.mjs", "src", "scripts/check.mjs", "tests", "README.md"],
+  "keywords": ["magpie", "magpie-plugin", "opencode", "opencode-auth", "provider", "keyruo"],
+  "magpie": {
+    "name": "KeyRuo",
+    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMjggMTI4Ij48cmVjdCB3aWR0aD0iMTI4IiBoZWlnaHQ9IjEyOCIgcng9IjI4IiBmaWxsPSIjNWI4Y2ZmIi8+PC9zdmc+",
+    "providers": { "keyruo": { "id": "keyruo", "name": "KeyRuo", "website": "https://keyruo.com" } },
+    "maxConcurrency": 1
+  },
+  "scripts": { "test": "node --test", "check": "node scripts/check.mjs" }
+}
