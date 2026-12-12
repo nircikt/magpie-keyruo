@@ -15,7 +15,8 @@
 //       200 错误信封/text/html 壳页归一；idle timeout 注入 OpenAI 形状错误 SSE + x-magpie 头。
 import { ApiError, asApiError, errorResponse, errorResponseOf, retryAfterSeconds, isAuthCode, isCreditCode, isModelCode, CODES } from "./errors.mjs"
 
-// KeyRuo 实测平均 TTFB 55.9s；30s 会把正常请求误判超时。默认 75s，可用 KEYRUO_TTFB_MS 调整。
+// 既有实测平均 55.9s 是请求总耗时，未单独测量 TTFB，不能据此推断首字节时间。
+// 首字节超时预算默认 75s，可用 KEYRUO_TTFB_MS 调整。
 // 环境变量 clamp [5_000, 300_000]；0/负/非法一律回退默认。
 const readTtfbMs = () => {
   const n = Number(process?.env?.KEYRUO_TTFB_MS)

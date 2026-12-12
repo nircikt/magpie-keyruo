@@ -5,10 +5,13 @@ KeyRuo（KEY RUO / api.keyruo.com）的 magpie provider 插件：把该站点的
 - 上游：`https://api.keyruo.com/v1`
 - Provider id：`keyruo`（凭据按 provider id 存，上线后不变）
 - 显示名：KeyRuo
-- 登录：在 KeyRuo 控制台创建 API key，粘贴为 `Bearer` key；静态 API key，无 OAuth／刷新令牌需求，插件不暴露 `auth.refresh`
+- 登录：两种方式
+  1. **API key**：在 KeyRuo 控制台创建 API key，粘贴为 `Bearer` key（静态 key，插件不暴露 `auth.refresh`）。
+  2. **面板账号（邮箱+密码）**：`POST https://keyruo.com/api/v1/auth/login` 取面板 JWT，再 `GET /api/v1/keys` 取第一条 active 的 sk key 作为 provider key；面板 JWT 与固定 UA 存进凭据 `metadata.panelToken/panelRefresh/panelExpiresAt/panelUa`，供兑换工具使用。密码只在登录请求里出现一次，不写入元数据/日志。若登录成功但取不到 sk key，登录直接失败并提示「面板登录成功但未找到 sk API key」。
+- 面板域名：`https://keyruo.com`（面板 API）；`api.keyruo.com` 的 sk key 不能兑换兑换码（实测 401 `INVALID_TOKEN`）。
 - 模型目录：从 `/v1/models` 动态拉取，模型名优先取 `display_name`（去空白）→ `name` → 静态兜底；模型 id 保持 `gpt-6.1-sol`
 - 请求转发：`/v1/chat/completions`、`/v1/models` 等 OpenAI 兼容路径透传；SSE 首事件错误预检 → 真 401/429 + `x-magpie-error` 头（无 200 假绿）、后续错误帧优先、1MiB 仅未终止残留 carry 才护栏、空闲看门狗、200 JSON 错误信封归一、429 `Retry-After` 透传、POST 不重试
-- 首字节超时（TTFB）：KeyRuo 实测平均 55.9s，默认 75s，可用环境变量 `KEYRUO_TTFB_MS` 调整（clamp 5_000–300_000；非法值回退 75s）；也可在插件工厂选项传 `ttfbMs`（测试注入，下限 1ms）覆盖；超时返回 504，POST 不重试
+- 首字节超时（TTFB）预算默认 75s（既有实测平均 55.9s 是请求总耗时，未单独测量 TTFB），可用环境变量 `KEYRUO_TTFB_MS` 调整（clamp 5_000–300_000；非法值回退 75s）；也可在插件工厂选项传 `ttfbMs`（测试注入，下限 1ms）覆盖；超时返回 504，POST 不重试
 
 ## 额度字段
 
@@ -20,6 +23,24 @@ KeyRuo（KEY RUO / api.keyruo.com）的 magpie provider 插件：把该站点的
 - `daily_usage` 语义未经实测确认：只给 `aside` 的 display（如「3 次」），不给 `used`
 - 401 + 精确认证码（`API_KEY_REQUIRED` / `INVALID_API_KEY` / `API_KEY_DISABLED`）→ `signIn:"expired"`；401 非认证码只给 error；403/5xx/额度不可读 → `signIn:"kept"`，绝不标 expired
 - 超时（默认 15s，可注入）只给 `error`，不标 `expired`
+
+## 兑换码工具（同包 tool）
+
+`redeem_code`（写）/ `redeem_history`（只读）与插件登录态共用 `plugin-auth.json` 里的面板凭据。
+
+- 需要**面板账号 JWT**（`metadata.panelToken`）。只有 sk API key 时返回 `error_category:"AUTH"` 并提示改用面板账号登录；`api.keyruo.com` 的 sk key 实测 401 `INVALID_TOKEN`，不能兑换。
+- **严格成功判定**：必须 `code===0` 且 `data` 为非空对象；空 body、非 JSON、`success:false`/`ok:false`、缺业务码、`data` 为空一律失败；200 信封里的数字业务码（401/429/5xx）按 http_status 升格分类。响应体读取上限 1 MiB，超限给 `PANEL_RESPONSE_TOO_LARGE`。
+- `code` 原样发送：不 trim、不改大小写；本地只拒全空白/控制字符/超过 256 字符，以及 sk-/Bearer/JWT 形态的「误把凭据当兑换码」。
+- 成功返回 `success/message/redeemed_code_masked/activity/balance_before|after|delta/concurrency_before|after|delta/account/elapsed_ms`。余额快照失败给 `null` 并 `degraded:true` + `errors`，绝不填 0。
+- **POST 非幂等**：网络错误/5xx/超时/坏响应体/**请求发出后被取消**一律 `ambiguous:true` + `do_not_retry:true`，工具不自动重发；先用 `redeem_history` 确认是否已到账。发出前取消返回 `cancelled:true`（零网络、可安全重试）。
+- `REDEEM_CODE_LOCKED` 视为「处理中」：`ambiguous:true` + `do_not_retry:true` + `retry_after_sec:10`，先查历史再决定；`TOKEN_EXPIRED`/`INVALID_TOKEN`/裸 401 自动刷新一次并重发一次（401 表示未执行），刷新后仍失败才 `fatal:true`；`SESSION_BINDING_MISMATCH`/`TOKEN_REVOKED` 等直接 fatal。
+- 全局 deadline 45s，每跳取 `min(20s, 剩余)`；剩余不足 2s 不再发请求，返回 `partial:true`/`timed_out:true`。
+- **独立会话存储**：工具只读宿主 `plugin-auth.json`，轮换会话写入同配置目录的插件专属 `keyruo-panel-sessions.json`。按账号和初始登录代际（原 refresh/token 指纹）绑定，新实例优先采用该代际的新会话；重新登录后旧代际会话不再采纳。配置目录级磁盘锁跨进程串行保护「读最新→刷新→原子落盘」，搭车调用采纳已轮换值而不重复刷新，所有账号合并写入避免互相覆盖；锁等待响应取消及剩余预算。已有 sidecar 写前备份，备份失败停止覆盖；坏文件给明确错误且保留原件。写回失败返回 `degraded:true` + `errors[]` 提示重新登录风险，已成功兑换仍保留 `success:true`。所有面板请求统一使用凭据里的 `panelUa`。
+- POST 的 429 / `REDEEM_RATE_LIMITED` 返回 `retryable:false` + `do_not_retry:true`，避免直接重提同一码放大限流；GET 历史/余额查询保留可重试语义。凭据形态识别在副本上移除前导空白，合法兑换码仍原样发送。
+- **脱敏**：服务端 message/notes 回显整码也会被替换为 mask（大小写/分隔符变体都覆盖），结果 JSON 永不包含完整兑换码；`redeem_history` 每条只给 `code_masked/type/value/status/used_at/group`，同码同时间的重复行会收敛。
+- 会话绑定 `sha256(IP+UA)`：面板请求固定 UA 常量，不要与浏览器共用 token。
+- 凭据文件损坏（非法 JSON）与「空文件/未登录」区分：损坏返回 `STORE_CORRUPT` 且不覆盖原文件。
+- 面板登录要求 sk key 为**未脱敏明文**且匹配 `^sk-[A-Za-z0-9_-]{16,}$`；`sk-****1234` 这类展示值不会被当成凭据。
 
 ## 安装
 
@@ -36,7 +57,7 @@ magpie provider test keyruo
 ```powershell
 node --test --test-timeout=20000 tests/*.test.mjs
 node scripts/check.mjs
-node scripts/verify-release.mjs . v0.2.0 github:nircikt/magpie-keyruo#<sha>
+node scripts/verify-release.mjs . v0.2.1 github:nircikt/magpie-keyruo#<sha>
 ```
 
 ## 逆向依据

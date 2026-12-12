@@ -82,10 +82,36 @@ try {
   const loader = await hooks.auth.loader(async () => ({ type: "api", key: "" }))
   check(typeof loader.baseURL === "string" && typeof loader.fetch === "function", "loader 至少给 baseURL+fetch")
 
+  // ---------- 3.1 tool 钩子（同包兑换工具）----------
+  // 兑换码工具与 config/auth/provider 并列，仍是单工厂单导出；schema 必须是合法 JSON Schema。
+  const tool = hooks.tool
+  check(!!tool && typeof tool === "object", "返回 tool 钩子（同包兑换工具）")
+  const TOOL_NAME_RE = /^[A-Za-z0-9_-]{1,48}$/
+  for (const name of ["redeem_code", "redeem_history"]) {
+    const t = tool?.[name]
+    check(!!t, `tool.${name} 存在`)
+    check(TOOL_NAME_RE.test(name), `tool.${name} 名字符合宿主正则（源码写短名）`)
+    check(typeof t?.execute === "function", `tool.${name} 有 execute`)
+    check(typeof t?.description === "string" && t.description.length > 0, `tool.${name} 有 description`)
+    check(t?.args?.type === "object", `tool.${name} args 是 object schema`)
+    check(t?.args?.additionalProperties === false, `tool.${name} args 关闭 additionalProperties`)
+  }
+  check(Array.isArray(tool?.redeem_code?.args?.required) && tool.redeem_code.args.required.includes("code"),
+    "redeem_code required 含 code")
+  check(tool?.redeem_code?.args?.properties?.code?.type === "string", "redeem_code.code 是 string")
+  check(tool?.redeem_history?.args?.properties?.limit?.minimum === 1 &&
+    tool?.redeem_history?.args?.properties?.limit?.maximum === 20, "redeem_history.limit 边界 1..20")
+  check(/sk API key 不能兑换|sk key 不能兑换/.test(String(tool?.redeem_code?.description ?? "")),
+    "redeem_code 描述声明 sk key 不能兑换")
+
   // ---------- 3.5 运行时行为自检（真调用 relay/usage，stub 注入，非形状扫描）----------
   // 原版只扫形状：6 个高危 bug（重试双计费/错误信封透传/usage 永挂/日志泄 token…）全部漏检
   try {
     const srcUrl = new URL("src/", entryUrl)
+    const panelMod = await import(new URL("panel.mjs", srcUrl))
+    check(String(panelMod.PANEL_BASE).startsWith("https://"), `PANEL_BASE 是 https（实际 ${panelMod.PANEL_BASE}）`)
+    check(panelMod.PANEL_BASE === "https://keyruo.com", "PANEL_BASE 是面板域名 https://keyruo.com（不是 api.keyruo.com）")
+    check(!String(panelMod.PANEL_BASE).includes("api.keyruo.com"), "PANEL_BASE 未误用 sk API 域名")
     const { createRelay } = await import(new URL("relay.mjs", srcUrl))
     const mkRelay = (impl) => createRelay({
       fetchImpl: impl,
@@ -184,6 +210,34 @@ try {
     const { tokenOf } = await import(new URL("auth.mjs", srcUrl))
     check(tokenOf({ key: "K", access: "A" }) === "K" && tokenOf({ key: "", access: "A" }) === "A",
       "tokenOf key 优先且空串 key 回退 access")
+
+    // 兑换工具真调用：结果只回 masked code，服务端 message 回显整码也要 scrub（零真实网络）
+    const { createKeyRuoTools } = await import(new URL("tools.mjs", srcUrl))
+    const probeCode = "CHECK-REDEEM-CODE-123456"
+    const jr = (body) => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } })
+    const probeTools = createKeyRuoTools({
+      timeoutMs: 200,
+      readStore: () => ({ keyruo: { type: "api", key: "sk-x", metadata: { panelToken: "t", panelUa: "magpie-keyruo-panel/1.0" } } }),
+      fetchImpl: async (url) => {
+        if (String(url).endsWith("/api/v1/auth/me")) return jr({ code: 0, data: { balance: 1, concurrency: 1 } })
+        return jr({ code: 0, message: `兑换成功 ${probeCode}`, data: { type: "balance", value: 1, code: probeCode } })
+      },
+    })
+    const redeemOut = await probeTools.redeem_code.execute({ code: probeCode }, {})
+    check(redeemOut?.success === true, "兑换工具 mock 真调用成功")
+    check(!JSON.stringify(redeemOut).includes(probeCode), "兑换工具结果不回显完整兑换码")
+    check(typeof redeemOut?.redeemed_code_masked === "string" && redeemOut.redeemed_code_masked !== probeCode,
+      "兑换工具返回 masked code")
+    check(redeemOut?.activity?.value === 1 && !("code" in (redeemOut.activity ?? {})), "activity 白名单不含 code")
+
+    // 严格成功判定：200 空 body / 非 JSON / success:false 都不能判成功（红队 P0-1）
+    check(panelMod.failureOf({ httpStatus: 200, json: null }) !== null, "200 空 body 必须判失败")
+    check(panelMod.failureOf({ httpStatus: 200, json: { success: false } }) !== null, "200 success:false 必须判失败")
+    check(panelMod.failureOf({ httpStatus: 200, json: { code: 0, data: {} } }) !== null, "code 0 + 空 data 必须判失败")
+    check(panelMod.failureOf({ httpStatus: 200, json: { code: 0, data: { ok: 1 } } }) === null, "code 0 + 非空 data 判成功")
+    const elevated = panelMod.classifyPanelError({ code: "500", httpStatus: 500 }, { method: "POST" })
+    check(elevated.error_category === "SERVER" && elevated.ambiguous === true && elevated.retryable === false,
+      "POST 5xx 必须 ambiguous 且 retryable false")
   } catch (error) {
     problems.push(`运行时行为自检失败：${error?.message ?? error}`)
   }
@@ -213,6 +267,16 @@ for (const file of sourceFiles) {
   const text = readFileSync(file, "utf8")
   for (const [re, label] of forbidden) check(!re.test(text), `${file.replace(root, ".")} 无 ${label}`)
 }
+
+// 兑换码纪律：面板/工具/脱敏三个模块不得有任何 console 日志出口（完整码绝不进日志）；
+// 工具结果只能通过 redeemed_code_masked 暴露码。
+for (const rel of ["src/panel.mjs", "src/tools.mjs", "src/mask.mjs"]) {
+  const text = readFileSync(join(root, rel), "utf8")
+  check(!/console\.(log|error|warn|info|debug|trace)/.test(text), `${rel} 无 console 日志（兑换码不进日志）`)
+  check(!/process\.(stdout|stderr)\.write/.test(text), `${rel} 不直接写 stdout/stderr`)
+}
+check(/redeemed_code_masked/.test(readFileSync(join(root, "src/tools.mjs"), "utf8")),
+  "兑换结果只以 redeemed_code_masked 暴露码")
 
 // ---------- 5. 编码纪律（V16：编辑工具偶发把 CJK 写成 U+FFFD，写完必须机器扫）----------
 // 本次实测：模板自身曾出现 2 处 U+FFFD（relay.mjs 注释 + README），当时 check.mjs 无此段 ⇒ 静默漏过。

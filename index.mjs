@@ -18,6 +18,9 @@ import { tokenOf } from "./src/auth.mjs"
 import { createRelay } from "./src/relay.mjs"
 import { createCatalogReader } from "./src/catalog.mjs"
 import { errorResponse, asApiError, isAuthCode, isCreditCode, isModelCode } from "./src/errors.mjs"
+import { PANEL_BASE, PANEL_TIMEOUT_MS, classifyPanelError, panelSignIn } from "./src/panel.mjs"
+import { createKeyRuoTools } from "./src/tools.mjs"
+import { maskCode, scrubCode } from "./src/mask.mjs"
 
 const VERSION = createRequire(import.meta.url)("./package.json").version
 const log = (...args) => { /* 挂到 ctx.client.app.log；token 绝不进日志 */ }
@@ -48,6 +51,8 @@ export const KeyRuoPlugin = async (input, options) => {
   const fetchImpl = typeof options?.fetch === "function" ? options.fetch : globalThis.fetch
   // 超时可注入：工厂 options.usageTimeoutMs 或每次调用 opts.timeoutMs（测试不再真等 15s）。
   const usageTimeoutMs = positiveMs(options?.usageTimeoutMs, USAGE_TIMEOUT_MS)
+  // 面板请求超时（登录/刷新/me/兑换/历史共用）；0/负/NaN 回退默认 20s。
+  const panelTimeoutMs = positiveMs(options?.panelTimeoutMs, PANEL_TIMEOUT_MS)
 
   const catalog = createCatalogReader({
     fetchImpl,
@@ -106,6 +111,36 @@ export const KeyRuoPlugin = async (input, options) => {
           placeholder: "sk-…",
           validate: (v) => (String(v ?? "").trim().length >= 10 ? undefined : "key 太短"),
           // 无 authorize：magpie 原样存 {type:"api",key}
+        },
+        {
+          type: "api",
+          label: "KeyRuo 面板账号（邮箱+密码）",
+          // 宿主 keyAsked() 判定：type==="api" && prompts 含 password && 有 authorize。
+          // 不声明 password prompt 时宿主会自己再弹 key 框，authorize 只拿到空答案。
+          placeholder: "面板邮箱 + 密码",
+          prompts: [
+            {
+              type: "text",
+              key: "email",
+              message: "KeyRuo 面板邮箱",
+              placeholder: "name@example.com",
+              validate: (v) => (String(v ?? "").trim().includes("@") ? undefined : "请输入邮箱地址"),
+            },
+            {
+              type: "password",
+              key: "password",
+              message: "KeyRuo 面板密码（只用于登录，不写入元数据/日志）",
+              placeholder: "面板密码",
+            },
+          ],
+          // 内嵌契约 apiKey() 对 api 型 authorize 只认 {type:"success"|"failed"}，没有独立 callback 钩子；
+          // 这里把网络动作整体放进一次性的 panelSignIn（一次 POST 登录 + 一次 GET keys，无轮询，秒回形状）。
+          authorize: (inputs, ctx = {}) => panelSignIn({
+            inputs,
+            fetchImpl,
+            signal: ctx?.signal,
+            timeoutMs: panelTimeoutMs,
+          }),
         },
         // OAuth 范例：
         // {
@@ -248,8 +283,20 @@ export const KeyRuoPlugin = async (input, options) => {
     },
 
     // tool 钩子：加进插件本身——同一工厂返回值里 tool 与 provider 并列（不建独立 tools 插件包，也不多导出函数）
-    // tool: { my_tool: { description, args, async execute(args, ctx) { ... } } },
+    // redeem_code（非幂等，ambiguous 不重提）/ redeem_history（只读，脱敏）。
+    tool: createKeyRuoTools({
+      fetchImpl,
+      timeoutMs: panelTimeoutMs,
+      deadlineMs: options?.panelDeadlineMs,
+      storeDir: options?.storeDir,
+      readStore: options?.readStore,
+      writeStore: options?.writeStore,
+    }),
 
-    _internal: { PROVIDER, BASE, VERSION, modelsForConfig, modelsForProvider },
+    _internal: {
+      PROVIDER, BASE, PANEL_BASE, VERSION,
+      modelsForConfig, modelsForProvider,
+      maskCode, scrubCode, classifyPanelError,
+    },
   }
 }
