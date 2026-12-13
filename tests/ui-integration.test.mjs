@@ -172,7 +172,10 @@ test("UI integration: host factory forwards default/custom ports and always bind
     assert.equal(plugin._internal.uiError, "")
     await assertProviderAndTools(plugin)
   }
-  assert.deepEqual(calls, [{ port: 3499, host: "127.0.0.1" }, { port: 35123, host: "127.0.0.1" }])
+  // IPv4 loopback is the primary bind; the IPv6 loopback is a best-effort companion so a
+  // client that resolves `localhost` to ::1 first does not see "拒绝连接" (BUG #548).
+  assert.deepEqual(calls.filter(c => c.host === "127.0.0.1"), [{ port: 3499, host: "127.0.0.1" }, { port: 35123, host: "127.0.0.1" }])
+  assert.deepEqual(calls.filter(c => c.host === "::1").map(c => c.port), [3499, 3499])
 })
 
 test("UI integration: listener startup failure is isolated from provider and redemption tools", async (t) => {

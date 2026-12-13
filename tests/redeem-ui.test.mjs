@@ -26,6 +26,22 @@ async function fixture(t, execute = async ({ account }) => ({ success: true, acc
   return { svc, base, response, html, token, api, seen }
 }
 
+test("IPv4 and IPv6 loopback both serve the panel (BUG #548 拒绝连接)", async t => {
+  const f = await fixture(t)
+  assert.equal((await fetch(`http://127.0.0.1:${f.svc.port}/health`)).status, 200)
+  // `localhost` is AAAA-first on Windows, so a client that does not fall back to IPv4 shows
+  // ERR_CONNECTION_REFUSED unless ::1 is served too. Skip only when this host has no IPv6 stack.
+  const probe = createServer()
+  const ipv6 = await new Promise(resolve => {
+    probe.once("error", () => resolve(false))
+    probe.listen(0, "::1", () => probe.close(() => resolve(true)))
+  })
+  if (!ipv6) return
+  assert.equal((await fetch(`http://[::1]:${f.svc.port}/health`)).status, 200)
+  // Host gate accepts the IPv6 spelling for real panel traffic (foreign Host is covered above).
+  assert.equal((await fetch(`http://[::1]:${f.svc.port}/api/accounts`, { headers: { "x-keyruo-ui-token": f.token } })).status, 200)
+})
+
 test("port validation and default", () => {
   assert.equal(uiPortOf(undefined), 3499)
   assert.equal(uiPortOf("12345"), 12345)
@@ -118,6 +134,9 @@ test("network and server errors still lock uncertain redemptions", async t => {
 test("API checks origin token content type and exact account", async t => {
   const f = await fixture(t)
   assert.equal((await f.api("accounts", null, { origin: "https://evil.test" })).status, 403)
+  // Chromium sends no Origin on same-origin GET (real Wails panel / direct top-level page).
+  // Missing Origin must not be mistaken for a foreign origin; the token still gates the request.
+  assert.equal((await fetch(`${f.base}/api/accounts`, { headers: { "x-keyruo-ui-token": f.token } })).status, 200)
   assert.equal((await f.api("accounts", null, { "x-keyruo-ui-token": "bad" })).status, 403)
   assert.equal((await fetch(`${f.base}/api/accounts`)).status, 403)
   for (const account of [undefined, "a@example.test", "a", "keyruo#missing"]) assert.equal((await f.api("redeem", { account, code: "code" })).status, 400)

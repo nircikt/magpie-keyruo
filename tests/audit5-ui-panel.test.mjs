@@ -110,7 +110,7 @@ test('account label markup stays data and token never enters request URLs', {tim
 })
 test('page CSP limits connections to its own listening port', {timeout:5000},async t=>{
  const f=await fixture(t);const r=await fetch(f.base);const csp=r.headers.get('content-security-policy');const connect=/connect-src ([^;]+)/.exec(csp)[1]
- assert.equal(connect,`http://127.0.0.1:${f.svc.port} http://localhost:${f.svc.port}`)
+ assert.equal(connect,`http://127.0.0.1:${f.svc.port} http://localhost:${f.svc.port} http://[::1]:${f.svc.port}`)
 })
 test('OPTIONS precedes token gate and malformed token is rejected', {timeout:5000},async t=>{
  const f=await fixture(t);assert.equal((await fetch(f.base+'api/accounts',{method:'OPTIONS',headers:{origin:'null'},signal:AbortSignal.timeout(3000)})).status,204)

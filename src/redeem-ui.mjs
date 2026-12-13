@@ -500,9 +500,9 @@ async function startRedeemUIInstance({ port = 3499, tools, storeDir, readStore, 
       return "notified"
     } catch { return "skipped" }
   }
-  const server = createServer(async (req, res) => {
+  const handler = async (req, res) => {
     const actualPort = server.address()?.port
-    const allowedHosts = new Set([`127.0.0.1:${actualPort}`, `localhost:${actualPort}`])
+    const allowedHosts = new Set([`127.0.0.1:${actualPort}`, `localhost:${actualPort}`, `[::1]:${actualPort}`])
     const headers = { "cache-control": "no-store", "x-content-type-options": "nosniff", "referrer-policy": "same-origin" }
     // submitted:false is proven by a zero tool-execution count on the write path, never inferred
     // from the HTTP status class. A read-path (history) error carries no redemption field at all.
@@ -526,12 +526,12 @@ async function startRedeemUIInstance({ port = 3499, tools, storeDir, readStore, 
       path = url.pathname
       if (path === "/health" && req.method === "GET") return reply(200, { service: MARKER, version, storeIdentity })
       if (path === "/" && req.method === "GET") {
-        res.writeHead(200, { ...headers, "content-type": "text/html; charset=utf-8", "content-security-policy": CSP.replace("connect-src http://127.0.0.1:* http://localhost:*", `connect-src http://127.0.0.1:${actualPort} http://localhost:${actualPort}`) })
+        res.writeHead(200, { ...headers, "content-type": "text/html; charset=utf-8", "content-security-policy": CSP.replace("connect-src http://127.0.0.1:* http://localhost:*", `connect-src http://127.0.0.1:${actualPort} http://localhost:${actualPort} http://[::1]:${actualPort}`) })
         return res.end(page(token))
       }
       if (path === "/checkin" && req.method === "GET") {
         // Page only: the launch runs through the token-gated POST this page fires on load.
-        res.writeHead(200, { ...headers, "content-type": "text/html; charset=utf-8", "content-security-policy": CSP.replace("connect-src http://127.0.0.1:* http://localhost:*", `connect-src http://127.0.0.1:${actualPort} http://localhost:${actualPort}`) })
+        res.writeHead(200, { ...headers, "content-type": "text/html; charset=utf-8", "content-security-policy": CSP.replace("connect-src http://127.0.0.1:* http://localhost:*", `connect-src http://127.0.0.1:${actualPort} http://localhost:${actualPort} http://[::1]:${actualPort}`) })
         return res.end(checkinPage(actualPort, token))
       }
       if (!path.startsWith("/api/")) return reply(404, { message: "入口不存在" })
@@ -540,8 +540,13 @@ async function startRedeemUIInstance({ port = 3499, tools, storeDir, readStore, 
       // cross-site Fetch Metadata: a Fetch Metadata gate would break the real page. The 64-hex
       // token, which a foreign page cannot read, is the write gate; the origin allowlist only
       // stops a named remote origin from being accepted.
-      if (origin !== "null" && origin !== `http://127.0.0.1:${actualPort}` && origin !== `http://localhost:${actualPort}`) return reply(403, { message: "页面来源不匹配", code: "UI_ORIGIN_REJECTED" })
-      cors = { "access-control-allow-origin": origin, "vary": "Origin" }
+      // Same-origin fetches from a top-level document legitimately omit Origin in Chromium;
+      // the Wails panel iframe sends Origin: null. Both are accepted here. A foreign page still
+      // cannot pass because the 64-hex token (header) and matching Host are page-local, and a
+      // named remote origin is still rejected.
+      const allowedOrigin = origin === undefined || origin === null || origin === "null" || origin === `http://127.0.0.1:${actualPort}` || origin === `http://localhost:${actualPort}`
+      if (!allowedOrigin) return reply(403, { message: "页面来源不匹配", code: "UI_ORIGIN_REJECTED" })
+      cors = { "access-control-allow-origin": origin || "null", "vary": "Origin" }
       if (req.method === "OPTIONS") return reply(204, null, { ...cors, "access-control-allow-methods": "GET, POST", "access-control-allow-headers": "content-type, x-keyruo-ui-token" })
       const given = req.headers["x-keyruo-ui-token"]
       if (typeof given !== "string" || !/^[0-9a-f]{64}$/.test(given) || !timingSafeEqual(Buffer.from(given), Buffer.from(token))) return reply(403, { message: "页面已过期，请重新打开 KeyRuo 编辑页", code: "UI_TOKEN_STALE" }, cors)
@@ -627,10 +632,19 @@ async function startRedeemUIInstance({ port = 3499, tools, storeDir, readStore, 
       const message = error?.uiMessage === true && typeof error.message === "string" ? error.message : "兑换页面服务异常，请重新打开页面"
       reply(status, { message }, cors)
     }
-  })
+  }
+  const server = createServer(handler)
+  // `localhost` resolves to ::1 first on Windows. A panel/webview that does not fall back to
+  // IPv4 then shows "拒绝连接" although the service is up. Serving the same handler on the IPv6
+  // loopback keeps this loopback-only and makes both spellings work; if the stack has no IPv6
+  // the secondary bind simply fails and IPv4 keeps serving.
+  const server6 = createServer(handler)
   server.requestTimeout = 50_000
   server.headersTimeout = 10_000
   server.keepAliveTimeout = 1000
+  server6.requestTimeout = 50_000
+  server6.headersTimeout = 10_000
+  server6.keepAliveTimeout = 1000
   const interval = Number.isFinite(followerIntervalMs) && followerIntervalMs > 0
     ? Math.min(2_147_483_647, Math.max(1, followerIntervalMs)) : 1000
   const matches = r => r?.service === MARKER && r?.version === version && r?.storeIdentity === storeIdentity
@@ -644,6 +658,12 @@ async function startRedeemUIInstance({ port = 3499, tools, storeDir, readStore, 
       // Only a successful bind grants ownership; a matching health response never does.
       owned = true
       server.unref()
+      const port = server.address()?.port
+      // Best effort: no IPv6 stack (or ::1 taken by something else) must never break IPv4 service.
+      try {
+        server6.once("error", () => {})
+        server6.listen(port, "::1", () => server6.unref())
+      } catch { /* IPv4 alone is still a working service */ }
       resolve()
     }
     server.once("error", failed)
@@ -656,6 +676,9 @@ async function startRedeemUIInstance({ port = 3499, tools, storeDir, readStore, 
     closing = (async () => {
       // A pending listen can succeed after close starts. Drain it before closing the listener.
       await inflight
+      if (owned) await new Promise(resolve => {
+        try { server6.close(() => resolve()); server6.closeAllConnections?.() } catch { resolve() }
+      })
       if (owned) await new Promise(resolve => { server.close(resolve); server.closeAllConnections?.() })
       owned = false
       deregister()

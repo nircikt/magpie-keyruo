@@ -27,6 +27,10 @@ KeyRuo（KEY RUO / api.keyruo.com）的 magpie provider 插件：把该站点的
 - 凭据读取器抛错/宿主取消 → `kept`（取消带 `cancelled:true`），不裸抛、不废账号；body 读取限时限量（1MiB 帽）
 - 超时（默认 15s，可注入）只给 `error`，不标 `expired`
 
+## v0.4.3 更新
+
+修复 provider 卡片点「面板」后仍像「localhost 拒绝连接」的问题。服务其实在监听，`3499/health` 返回 0.4.2；真正的失败是同源 GET 的 `Origin` 头缺失被门禁当外部来源 403（Chromium 对同源 GET 不发 `Origin`，Wails 沙箱 iframe 发 `Origin: null`）。现在放行「无 Origin」这一正常形态，外部具名 origin 仍拒绝，64-hex token 与 Host 门禁不变；同时修掉「点面板拒绝连接」的第二个成因：服务只监听 `127.0.0.1`，而 Windows 上 `localhost` 先解析到 `::1`，不做回退的客户端（Wails/WebView2 面板）直接显示 `ERR_CONNECTION_REFUSED`。现在 IPv4 绑定成功后再尽力绑定 `::1`（无 IPv6 栈时静默跳过），Host/CSP/Origin 三处都接受 `[::1]:port`，仍只在本机回环。测试 694/694、check 483/483。
+
 ## v0.4.2 更新
 
 把 magpie-omniai 的那套面板视觉体系搬到 KeyRuo 上：入口卡与 3499 服务页共用一份 zinc 令牌（`--primary:#27272a` / 8px 圆角 / 禁用 45% 不透明度 / 暗色同族），旧的 27px 高、7px 圆角体系整体删除。
