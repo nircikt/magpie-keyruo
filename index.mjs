@@ -26,7 +26,19 @@ import { startRedeemUI } from "./src/redeem-ui.mjs"
 import { maskCode, scrubCode } from "./src/mask.mjs"
 
 const VERSION = createRequire(import.meta.url)("./package.json").version
-const log = (...args) => { /* 挂到 ctx.client.app.log；token 绝不进日志 */ }
+// Diagnostics must reach the host log when it offers one; a no-op sink hid every catalog and
+// key-directory failure. Credentials are redacted on the way out (callers already log key hashes).
+const redactLogText = (text) => text
+  .replace(/sk-[A-Za-z0-9_-]{6,}/g, "sk-***")
+  .replace(/Bearer\s+[A-Za-z0-9._~+/-]{6,}=*/gi, "Bearer ***")
+  .replace(/eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}/g, "eyJ***")
+const makeLog = (input, options) => {
+  const sink = typeof options?.log === "function" ? options.log
+    : typeof input?.client?.app?.log === "function" ? input.client.app.log
+      : typeof input?.magpie?.log === "function" ? input.magpie.log : null
+  if (!sink) return () => {}
+  return (...args) => { try { sink(...args.map((a) => (typeof a === "string" ? redactLogText(a) : a))) } catch { /* a broken host logger must not break the plugin */ } }
+}
 // ⚠ UA 必须按真实客户端抓包替换：自造 UA 会被上游 403 TM.00000001（网络繁忙，静默不可查）
 // P3：版本号单一真源用 package.json 的 VERSION，不再手写双真源
 const USER_AGENT = `magpie-keyruo/${VERSION}`
@@ -53,6 +65,7 @@ const positiveMs = (v, fallback) => {
 }
 
 export const KeyRuoPlugin = async (input, options) => {
+  const log = makeLog(input, options)
   const fetchImpl = typeof options?.fetch === "function" ? options.fetch : globalThis.fetch
   // 超时可注入：工厂 options.usageTimeoutMs 或每次调用 opts.timeoutMs（测试不再真等 15s）。
   const usageTimeoutMs = positiveMs(options?.usageTimeoutMs, USAGE_TIMEOUT_MS)
@@ -114,9 +127,10 @@ export const KeyRuoPlugin = async (input, options) => {
   // Provider settings panel stays inside magpie; only the plugin host serves its loopback UI.
   // No listener during imports, OpenCode loads, or ordinary unit tests.
   let uiError = ""
+  let uiHandle = null
   if (input?.magpie && options?.ui !== false) {
     try {
-      await startRedeemUI({ port: options?.uiPort ?? 3499, tools,
+      uiHandle = await startRedeemUI({ port: options?.uiPort ?? 3499, tools,
         storeDir: options?.storeDir ?? storeDirOf(input?.directory), version: VERSION })
     } catch (error) {
       uiError = String(error?.message ?? "兑换面板启动失败")
@@ -397,6 +411,9 @@ export const KeyRuoPlugin = async (input, options) => {
       PROVIDER, BASE, PANEL_BASE, VERSION, uiError,
       modelsForConfig, modelsForProvider,
       maskCode, scrubCode, classifyPanelError,
+      // The host has no unload hook for this factory; expose the listener handle so a reload
+      // (or a test) can shut the service down instead of leaking it for the process lifetime.
+      closeUI: async () => { if (uiHandle) { const handle = uiHandle; uiHandle = null; await handle.close() } },
     },
   }
 }

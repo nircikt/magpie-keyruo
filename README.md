@@ -27,9 +27,19 @@ KeyRuo（KEY RUO / api.keyruo.com）的 magpie provider 插件：把该站点的
 - 凭据读取器抛错/宿主取消 → `kept`（取消带 `cancelled:true`），不裸抛、不废账号；body 读取限时限量（1MiB 帽）
 - 超时（默认 15s，可注入）只给 `error`，不标 `expired`
 
+## v0.3.11 更新
+
+全面自检（3 路审计 + 复现脚本，P1 3 项 / P2 11 项）后的修复版。核心一条：0.3.10 的置前脚本**在冷启动时直接放弃**。
+
+- **P1 冷启动不再放弃（真正的「点了签到没弹窗口」根因）**：0.3.10 的置前脚本第一步就是 `Get-Process Telegram | Where MainWindowHandle -ne 0`，没有窗口就 `exit 0`；冷启动（Telegram 未运行）时 900/2600ms 两次尝试都撞在窗口还没建出来的瞬间，脚本早已退出，之后再没人管。现改为**一个有界 worker**（最多 8s）：每 400ms 轮询，等窗口出现；托盘态（有进程无主窗口）再用 `Start-Process 'tg://resolve?domain=keyruobot'` 走一次 ShellExecute 把它唤回来；拿到窗口后按「最小化 / 前台仍是 magpie / Telegram 进程是本轮点击后才启动」三者之一才置前，绝不从用户正用的其他应用抢焦点。真机对照：冷启动点击后 `t+0 fg=magpie telegram=none` → `t+3s fg=Telegram window:Telegram`（0.3.10 同一场景 11s 后前台仍是宿主）。
+- **P1 `GET /checkin` 不再直接唤起**：过去该 GET 会直接 spawn 深链，任何网页放一个 `<img src="http://127.0.0.1:3499/checkin">` 就能让用户机器弹 Telegram（CSRF 式骚扰，且无冷却）。现在 GET 只返回确认页，页面加载后自己带令牌 `POST /api/checkin`；POST 仍是 Origin + `x-keyruo-ui-token` 双闸，忽略客户端传的 URL。
+- **P1 热重载不再把 GUI 钉在旧版本**：`index.mjs` 过去丢弃 `startRedeemUI` 的关闭句柄，插件升级后同端口同配置的旧实例仍在监听，面板一直是旧页面（还叠加 1s follower 累积）。现在回环服务有进程内注册表：同 store+端口的旧实例被新实例**主动关闭**，follower 不再叠加；`close()` 同时取消待执行的置前定时器并结束已 spawn 的 PowerShell worker。
+- **P2**：`uiPort` 未就绪时点签到不再导航到死端口（提示「正在初始化」）；`ui:false` / 非法端口只给手动地址；spawn 一律 `windowsHide` 且失败只 warn 一次（不再静默）；令牌文件权限过宽（group/other 可读）打 `KeyRuoUIWarning`；`index.mjs` 的日志从空实现接到宿主日志并脱敏 `sk-*` / `Bearer` / JWT；relay 超时与网络错误按 `name`/`code` 分类（不再用 `message` 正则误判），POST 连接失败统一 503 `errorResponse`（取消仍即时 499，不毒化共享 inflight），`opaqueredirect` 单独诊断；`scripts/check.mjs` 秘密扫描纳入 `.js`。
+- **测试**：548/548（新增 `tests/audit6-lifecycle.test.mjs` 10 项、`tests/audit6-relay.test.mjs` 11 项、`tests/checkin-focus.test.mjs` 5 项、`tests/checkin-link.test.mjs` 扩充），`node scripts/check.mjs` 435/435。
+
 ## v0.3.10 更新
 
-- **换成 ShellExecute 路径唤起**：Windows 改用 `cmd /c start "" tg://resolve?domain=keyruobot`（ShellExecute），而不是 `explorer.exe`。实测：Telegram 最小化时，`explorer.exe` 只把链接交过去、窗口仍旧最小化；`start` 会激活处理程序窗口，1 秒内恢复并到前台。Node 侧同一 spawn 方式已复现（最小化 → 唤起 → 窗口恢复）。
+- **换成 ShellExecute 路径唤起**：Windows 改用 `cmd /c start "" tg://resolve?domain=keyruobot`（ShellExecute），而不是 `explorer.exe`。实测：Telegram 最小化时，`explorer.exe` 只把链接交过去、窗口仍旧最小化；`start` 会激活处理程序窗口，**已有窗口**时 1 秒内恢复并到前台（冷启动不在 0.3.10 的覆盖范围内，见 v0.3.11）。
 - 0.3.9 的 PowerShell 置前脚本保留为兜底（非前台进程的 `SetForegroundWindow` 会被前台锁拒绝，因此只作补充，不作为主路径）。
 - 回环服务签到、令牌闸、固定目标、手动 https 出口与测试不变。
 
@@ -123,6 +133,9 @@ KeyRuo（KEY RUO / api.keyruo.com）的 magpie provider 插件：把该站点的
 - 仅监听本机 `127.0.0.1:3499`，桌面 iframe 使用 `http://localhost:3499/`。可通过插件选项 `uiPort` 调整端口，`ui:false` 关闭页面服务。
 - 宿主 GUI 的 provider context 为 `keyruo-plugin`；凭据的 provider id 仍是 `keyruo`。面板只注册到本插件的供应商设置中。
 - 旧插件宿主退出后，新实例自动接管同版本、同配置目录的监听端口，无需重启 magpie。门禁令牌持久化在配置目录（v0.3.4 起），接管后已打开的旧页令牌仍有效，无需重新载入。
+- **热重载（v0.3.11 起）**：插件升级后，同一配置目录 + 同一端口的旧实例会被新实例主动关闭，面板立即是新版本；旧版本只在宿主重启前继续服务。`close()` 会取消待执行的置前 worker。
+- **签到（「每日签到」按钮）**：点「每日签到」→ 面板内页导航到 `http://localhost:<uiPort>/checkin` → 该页自动带令牌 `POST /api/checkin` → 服务进程用 `cmd /c start` 唤起 `tg://resolve?domain=keyruobot` → 一个 8s 有界 worker 等窗口并置前。签到本身在机器人里点它自己的「每日签到」键盘按钮完成。
+- **签到的已知限制**：① 系统里没有 `tg:` 协议处理程序（未装 Telegram 桌面版）时不会打开任何窗口，页面始终显示手动地址 `https://t.me/keyruobot`；② 置前是 best-effort——若点击后你已经切到别的应用，worker 不会把焦点抢回来（这是有意的）；③ 托盘态依赖 ShellExecute 二次唤起，某些 Telegram 版本仍会只闪一下任务栏。
 - 提交前在插件自有 `keyruo-ui-submissions/` 中原子记录账号/代码组合的 SHA-256 指纹。记录不含原码、凭据或上游文案；成功与待核实记录跨热重载保留，不按时间自动解锁。明确失败才释放；普通历史查询不会解除待核实提交的防重保护。
 
 ## 兑换码工具（同包 tool）
@@ -158,7 +171,7 @@ magpie provider test keyruo
 ```powershell
 node --test --test-timeout=20000 tests/*.test.mjs
 node scripts/check.mjs
-node scripts/verify-release.mjs . v0.3.7 github:nircikt/magpie-keyruo#<sha>
+node scripts/verify-release.mjs . v0.3.11 github:nircikt/magpie-keyruo#<sha>
 ```
 
 ## 逆向依据

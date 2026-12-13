@@ -26,16 +26,21 @@ const sseRes = () => new Response(new ReadableStream({
 }), { status: 200, headers: { "content-type": "text/event-stream" } })
 
 // ---- B1：POST 连接层失败绝不重试（重发 = 双倍计费）----
-test("B1：POST 连接失败不重试，只调一次上游", async () => {
+// A6 口径变更：连接失败过去裸 throw，宿主只消费 Response；统一改 errorResponse（503/504），
+// 写请求「已提交/未提交」语义仍由上层工具/UI 负责，这里不新增字段。
+test("B1/A6：POST 连接失败不重试，只调一次上游并返回 503 errorResponse", async () => {
   let calls = 0
-  const relay = mkRelay(async () => { calls++; throw new Error("ECONNRESET") })
-  await assert.rejects(() => relay("https://x/v1/chat/completions", { method: "POST", body: "{}" }))
+  const relay = mkRelay(async () => { calls++; throw Object.assign(new Error("ECONNRESET"), { code: "ECONNRESET" }) })
+  const out = await relay("https://x/v1/chat/completions", { method: "POST", body: "{}" })
+  assert.equal(out.status, 503, "连接失败必须出口 503 Response，不得抛裸错")
+  const body = await out.json()
+  assert.equal(body.error.code, "upstream_error")
   assert.equal(calls, 1, `POST 失败重发了（调用 ${calls} 次）`)
 })
 
-test("B1：超时类错误（message 含 timeout）即使 GET 也不重试，直接 504", async () => {
+test("B1/A6：超时类错误（name=TimeoutError，message 中性）即使 GET 也不重试，直接 504", async () => {
   let calls = 0
-  const relay = mkRelay(async () => { calls++; throw new Error("upstream TTFB timeout") })
+  const relay = mkRelay(async () => { calls++; throw Object.assign(new Error("connection dropped"), { name: "TimeoutError" }) })
   const out = await relay("https://x/v1/models", { method: "GET" })
   assert.equal(out.status, 504, "超时必须出口 504 Response（宿主可识别），不得抛裸错")
   assert.equal(calls, 1)
@@ -45,7 +50,7 @@ test("B1：GET 连接失败恰好重试一次", async () => {
   let calls = 0
   const relay = mkRelay(async () => {
     calls++
-    if (calls === 1) throw new Error("ECONNREFUSED")
+    if (calls === 1) throw Object.assign(new Error("ECONNREFUSED"), { code: "ECONNREFUSED" })
     return jsonRes({ data: [] })
   })
   const out = await relay("https://x/v1/models", { method: "GET" })

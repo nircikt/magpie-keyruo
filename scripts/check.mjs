@@ -120,12 +120,20 @@ try {
       getHeaders: () => ({ "user-agent": "check/1.0" }),
     })
 
-    // B1：POST 连接失败绝不重试（重发 = 双倍计费）
+    // B1/A6：POST 连接失败绝不重试（重发 = 双倍计费）。口径变更：过去此处断言裸 throw；
+    // 宿主只消费 Response，改为统一 errorResponse（503/504），不新增 submitted 字段
+    // （写请求「已提交/未提交」语义沿用上层工具/UI 既有约定）。
     let postCalls = 0
-    const relayA = mkRelay(async () => { postCalls++; throw new Error("ECONNRESET") })
-    let postThrew = false
-    try { await relayA("https://x/v1/chat/completions", { method: "POST", body: "{}" }) } catch { postThrew = true }
-    check(postThrew && postCalls === 1, `relay POST 连接失败不重试（实际调用 ${postCalls} 次）`)
+    const relayA = mkRelay(async () => {
+      postCalls++
+      throw Object.assign(new Error("ECONNRESET"), { code: "ECONNRESET" })
+    })
+    let postOut = null
+    try { postOut = await relayA("https://x/v1/chat/completions", { method: "POST", body: "{}" }) } catch { /* 裸 throw = 回归 */ }
+    const postBody = postOut ? await postOut.json().catch(() => ({})) : {}
+    check(postOut instanceof Response && postOut.status === 503 &&
+      postBody?.error?.code === "upstream_error" && postCalls === 1,
+    `relay POST 连接失败不重试且统一 503 errorResponse（status=${postOut?.status} calls=${postCalls}）`)
 
     // B1：GET 连接失败恰好重试一次
     let getCalls = 0
@@ -263,7 +271,8 @@ function walk(dir) {
   for (const name of readdirSync(dir)) {
     const p = join(dir, name)
     if (statSync(p).isDirectory()) { if (!SKIP_DIRS.has(name)) walk(p) }
-    else if (name.endsWith(".mjs")) sourceFiles.push(p)
+    // A6：与下方编码扫描 TEXT_EXT 同口径，ui/redeem.js 等 .js 也要过秘密/本机路径门禁。
+    else if (name.endsWith(".mjs") || name.endsWith(".js")) sourceFiles.push(p)
   }
 }
 walk(root)

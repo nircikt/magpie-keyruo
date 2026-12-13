@@ -225,12 +225,16 @@ test("F1 503 with body stream erroring mid-read preserves upstream 503 (not swal
   assert.equal(out.status, 503, "diagnostic body read failure erased the known upstream status")
 })
 
-test("F2 POST connection failure rethrows original error without injecting token", { timeout: 6000 }, async () => {
+// A6 口径变更：此前 POST 连接失败裸 throw 原错，F2 断言 assert.rejects；宿主只消费 Response，
+// 现统一返回 503 errorResponse，故改为断言形状。原「token 不泄漏」检查保留；
+// 写请求「已提交/未提交」语义仍由上层工具/UI 负责，relay 不新增字段。
+test("F2 POST connection failure returns 503 errorResponse without injecting token", { timeout: 6000 }, async () => {
   const relay = mkRelay(async () => { throw new Error("fetch failed") })
-  await assert.rejects(() => bounded(relay(URL_CHAT, chatInit)), (e) => {
-    assert.ok(!String(e.message).includes(TOKEN), "token leaked into connection-failure message")
-    return true
-  })
+  const out = await bounded(relay(URL_CHAT, chatInit))
+  assert.equal(out.status, 503, "连接失败必须出口 503 Response，不得抛裸错")
+  const body = await out.json()
+  assert.equal(body.error.code, CODES.upstream)
+  assert.ok(!JSON.stringify(body).includes(TOKEN), "token leaked into connection-failure response")
 })
 
 test("F3 relay-constructed errors (504 timeout / 404 no-key) never contain the token", { timeout: 6000 }, async () => {

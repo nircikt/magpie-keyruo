@@ -17,46 +17,109 @@ const MAX_BODY = 8192
 // loopback service instead, via the OS shell, so Telegram opens as a real app window.
 const CHECKIN_URL = "https://t.me/keyruobot"
 const CHECKIN_DEEPLINK = "tg://resolve?domain=keyruobot"
-// tg: opens the chat in Telegram's existing window, which may stay minimized or behind
-// the provider panel. Restore and foreground that window after the protocol handoff.
-function focusTelegramWindow() {
-  if (process.platform !== "win32") return
-  const script = [
-    '$p=Get-Process Telegram -ErrorAction SilentlyContinue|Where-Object {$_.MainWindowHandle -ne 0}|Select-Object -First 1',
-    "if(-not $p){exit 0}",
-    'Add-Type -Namespace Kr -Name W -MemberDefinition \'[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h,int c); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h); [DllImport("user32.dll")] public static extern void SwitchToThisWindow(IntPtr h,bool alt); [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h); [DllImport("user32.dll")] public static extern void keybd_event(byte k,byte s,int f,int e);\'',
-    "[Kr.W]::keybd_event(18,0,0,0);[Kr.W]::keybd_event(18,0,2,0)",
-    "[Kr.W]::ShowWindow($p.MainWindowHandle,9)|Out-Null",
-    "[Kr.W]::BringWindowToTop($p.MainWindowHandle)|Out-Null",
-    "[Kr.W]::SwitchToThisWindow($p.MainWindowHandle,$true)",
-    "[Kr.W]::SetForegroundWindow($p.MainWindowHandle)|Out-Null",
-  ].join(";")
-  try {
-    const child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script], { detached: true, stdio: "ignore" })
-    child.once("error", () => {})
-    child.unref()
-  } catch { /* best effort: manual https fallback stays visible in the UI */ }
-}
-function launchTelegramCheckin() {
-  const fire = (target) => {
-    // `cmd /c start "" <link>` goes through ShellExecute, which activates the handler window;
-    // explorer.exe hands the link over but leaves an existing Telegram window minimized.
-    const child = process.platform === "win32"
-      ? spawn("cmd.exe", ["/c", "start", "", target], { detached: true, stdio: "ignore", windowsHide: true })
-      : process.platform === "darwin"
-        ? spawn("open", [target], { detached: true, stdio: "ignore" })
-        : spawn("xdg-open", [target], { detached: true, stdio: "ignore" })
-    child.once("error", () => {})
-    child.unref()
+// tg: opens the chat in Telegram's existing window, which may stay minimized or behind the
+// provider panel. Cold start is the hard case: at the first focus attempt Telegram often has
+// no main window yet (0.3.10 gave up immediately there, so nothing ever came to the front).
+// One bounded worker waits for the window, re-hands the link to ShellExecute for tray-only
+// Telegram, and only then restores/foregrounds it.
+const FOCUS_WAIT_MS = 8000
+const focusScript = (clickAt) => [
+  `$Click=${Math.trunc(Number(clickAt) || 0)}`,
+  "$deadline=(Get-Date).AddMilliseconds(" + FOCUS_WAIT_MS + ")",
+  "$refired=$false",
+  "$p=$null",
+  "while((Get-Date) -lt $deadline){",
+  "$any=Get-Process Telegram -ErrorAction SilentlyContinue",
+  "$p=$any|Where-Object {$_.MainWindowHandle -ne 0}|Select-Object -First 1",
+  "if($p){break}",
+  // Tray-only Telegram has a process but no main window: ShellExecute restores it.
+  "if($any -and -not $refired){Start-Process 'tg://resolve?domain=keyruobot';$refired=$true}",
+  "Start-Sleep -Milliseconds 400",
+  "}",
+  "if(-not $p){exit 0}",
+  'Add-Type -Namespace Kr -Name W -MemberDefinition \'[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h,int c); [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h); [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h,out int pid); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h); [DllImport("user32.dll")] public static extern void SwitchToThisWindow(IntPtr h,bool alt); [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h);\'',
+  "$h=$p.MainWindowHandle",
+  "$fgPid=0;[Kr.W]::GetWindowThreadProcessId([Kr.W]::GetForegroundWindow(),[ref]$fgPid)|Out-Null",
+  "$fgName=(Get-Process -Id $fgPid -ErrorAction SilentlyContinue).ProcessName",
+  "$started=[long](($p.StartTime.ToUniversalTime()-[datetime]'1970-01-01T00:00:00Z').TotalMilliseconds)",
+  // Act when Telegram is minimized, when the user is still on the magpie panel, or when this
+  // click just started Telegram. Never yank focus from an unrelated app they switched to.
+  "if(-not [Kr.W]::IsIconic($h) -and $fgName -notmatch '^magpie' -and $started -lt ($Click-2000)){exit 0}",
+  "[Kr.W]::ShowWindow($h,9)|Out-Null",
+  "[Kr.W]::BringWindowToTop($h)|Out-Null",
+  "[Kr.W]::SwitchToThisWindow($h,$true)",
+  "[Kr.W]::SetForegroundWindow($h)|Out-Null",
+].join(";")
+// -EncodedCommand (base64 UTF-16LE) keeps the script byte-exact across runtimes: no argv
+// quoting rules (Node vs Bun) can rewrite the inner double quotes of the Add-Type definition.
+export function buildFocusCommand(clickAt = Date.now()) {
+  return {
+    file: "powershell.exe",
+    args: ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", Buffer.from(focusScript(clickAt), "utf16le").toString("base64")],
   }
-  fire(CHECKIN_DEEPLINK)
-  for (const delay of [800, 2200, 5000]) {
-    const timer = setTimeout(focusTelegramWindow, delay)
-    if (typeof timer.unref === "function") timer.unref()
-  }
-  // No tg: handler means nothing opens; the UI always shows the https address as a manual fallback.
-  return true
 }
+// Rapid clicks (or a page that reloads /checkin in a loop) must not spawn a storm of shell
+// and PowerShell children. One launch per gap is enough; the UI still shows its confirmation.
+const CHECKIN_MIN_GAP_MS = 1200
+const pendingFocusTimers = new Set()
+const pendingFocusChildren = new Set()
+export function pendingFocusCount() { return pendingFocusTimers.size }
+export function cancelPendingFocus() {
+  for (const timer of pendingFocusTimers) clearTimeout(timer)
+  pendingFocusTimers.clear()
+  for (const child of pendingFocusChildren) { try { child.kill() } catch { /* already gone */ } }
+  pendingFocusChildren.clear()
+}
+let launchWarned = false
+const warnLaunchFailure = (error) => {
+  if (launchWarned) return
+  launchWarned = true
+  try { process.emitWarning(`签到唤起失败（可手动访问 ${CHECKIN_URL}）: ${String(error?.message || error)}`, "KeyRuoCheckinWarning") } catch {}
+}
+export function checkinLaunchAllowed(now, lastAt, minGap = CHECKIN_MIN_GAP_MS) {
+  if (!Number.isFinite(lastAt) || lastAt <= 0) return true
+  if (!Number.isFinite(now) || now < lastAt) return true // clock moved backwards: do not wedge
+  return now - lastAt >= minGap
+}
+// Injectable seams keep the launcher testable without opening Telegram on the test machine.
+export function createCheckinLauncher({ spawnImpl = spawn, schedule = setTimeout, platform = process.platform, nowImpl = Date.now } = {}) {
+  let lastLaunchAt = 0
+  const focus = (clickAt) => {
+    if (platform !== "win32") return
+    try {
+      const { file, args } = buildFocusCommand(clickAt)
+      const child = spawnImpl(file, args, { detached: true, stdio: "ignore", windowsHide: true })
+      child.once("error", warnLaunchFailure)
+      child.once("exit", () => pendingFocusChildren.delete(child))
+      pendingFocusChildren.add(child)
+      child.unref()
+    } catch (error) { warnLaunchFailure(error) }
+  }
+  return function launchTelegramCheckin() {
+    const now = nowImpl()
+    if (!checkinLaunchAllowed(now, lastLaunchAt)) return true
+    lastLaunchAt = now
+    const fire = (target) => {
+      // `cmd /c start "" <link>` goes through ShellExecute, which activates the handler window;
+      // explorer.exe hands the link over but leaves an existing Telegram window minimized.
+      const child = platform === "win32"
+        ? spawnImpl("cmd.exe", ["/c", "start", "", target], { detached: true, stdio: "ignore", windowsHide: true })
+        : platform === "darwin"
+          ? spawnImpl("open", [target], { detached: true, stdio: "ignore" })
+          : spawnImpl("xdg-open", [target], { detached: true, stdio: "ignore" })
+      child.once("error", warnLaunchFailure)
+      child.unref()
+    }
+    try { fire(CHECKIN_DEEPLINK) } catch (error) { warnLaunchFailure(error) }
+    // One worker owns the whole wait/restore budget, so a click never stacks focus processes.
+    const timer = schedule(() => { pendingFocusTimers.delete(timer); focus(now) }, 900)
+    pendingFocusTimers.add(timer)
+    if (typeof timer?.unref === "function") timer.unref()
+    // No tg: handler means nothing opens; the UI always shows the https address as a manual fallback.
+    return true
+  }
+}
+const launchTelegramCheckin = createCheckinLauncher()
 const CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src http://127.0.0.1:* http://localhost:*; frame-ancestors wails: http://wails.localhost http://127.0.0.1:* http://localhost:*; base-uri 'none'; form-action 'none'"
 
 // Transport-origin errors carry uiMessage so the outer catch may echo their (controlled) text.
@@ -72,8 +135,16 @@ export function uiPortOf(value, fallback = 3499) {
 const jsonEscape = (value) => JSON.stringify(value).replace(/</g, "\\u003c")
 const UI_STYLE = readFileSync(new URL("../ui/redeem.css", import.meta.url), "utf8")
 
-function checkinPage(port) {
-  return `<!doctype html><html lang="zh"><meta charset="utf-8"><title>KeyRuo 签到</title><style>${UI_STYLE}</style><body class="entry"><p class="note" style="padding:0 12px">已尝试在 Telegram 中打开 @keyruobot 的签到会话。若没有弹出窗口，请手动访问 <a href="${CHECKIN_URL}" target="_blank" rel="noopener noreferrer">${CHECKIN_URL}</a>。</p><div class="bar" style="padding:0 12px"><a class="linkbtn" href="http://localhost:${port}/">返回兑换页</a></div><script>parent.postMessage({magpie:1,method:'size',params:{height:190}},'*')<\/script></body></html>`
+// The GET only serves a page; the launch itself happens through the token-gated POST the page
+// fires on load. An unauthenticated GET must never spawn anything: any external page could
+// otherwise trigger it with <img src> or a no-cors fetch (Host gate alone does not stop that).
+function checkinPage(port, token) {
+  return `<!doctype html><html lang="zh"><meta charset="utf-8"><title>KeyRuo 签到</title><style>${UI_STYLE}</style><body class="entry"><p id="msg" class="note" role="status" aria-live="polite" style="padding:0 12px">正在唤起 Telegram 机器人 @keyruobot…</p><p class="note" style="padding:0 12px">若没有弹出窗口，请手动访问 <a href="${CHECKIN_URL}" target="_blank" rel="noopener noreferrer">${CHECKIN_URL}</a>。</p><div class="bar" style="padding:0 12px"><a class="linkbtn" href="http://localhost:${port}/">返回兑换页</a></div><script>
+const TOKEN=${jsonEscape(token)};
+const resize=()=>parent.postMessage({magpie:1,method:'size',params:{height:Math.min(320,Math.max(190,Math.ceil(document.body.getBoundingClientRect().height)))}},'*');
+new ResizeObserver(resize).observe(document.body);resize();
+(async()=>{try{const r=await fetch(new URL('api/checkin',location.href),{method:'POST',headers:{'x-keyruo-ui-token':TOKEN,'content-type':'application/json'},body:'{}'});document.getElementById('msg').textContent=r.ok?'已唤起 Telegram 机器人 @keyruobot。':'自动唤起失败，请手动访问 https://t.me/keyruobot';}catch(e){document.getElementById('msg').textContent='自动唤起失败，请手动访问 https://t.me/keyruobot';}resize();})();
+<\/script></body></html>`
 }
 
 function page(token) {
@@ -214,6 +285,16 @@ function submissionJournal(storeDir, inMemory) {
 // Shared by listeners using one store, including after a host reload. A directory mutex
 // serializes damaged-file repair; atomic publication prevents readers seeing partial JSON.
 const fallbackTokens = new Map()
+const tokenModeWarned = new Set()
+// Same honest warning as panel-store/key-directory: 0600 does not hold on every platform.
+function warnTokenMode(path) {
+  try {
+    if ((statSync(path).mode & 0o077) && !tokenModeWarned.has(path)) {
+      tokenModeWarned.add(path)
+      process.emitWarning(`兑换页面令牌文件在当前平台可被其他用户读取（0600 未生效）: ${path}`, "KeyRuoUIWarning")
+    }
+  } catch { /* unreadable metadata is not a reason to fail the service */ }
+}
 const TOKEN_LOCK_GRACE_MS = 30_000
 // Unknown liveness (permissions, transient read errors) is deliberately treated as live.
 function tokenLockSnapshot(lock) {
@@ -264,7 +345,7 @@ async function persistentToken(storeDir) {
   }
   // A committed valid token never needs the repair mutex.
   const existing = read()
-  if (existing) return existing
+  if (existing) { warnTokenMode(path); return existing }
   let locked = false, temporary, fd
   const owner = JSON.stringify({ pid: process.pid, ts: Date.now(), token: randomBytes(24).toString("hex") })
   try {
@@ -299,6 +380,7 @@ async function persistentToken(storeDir) {
       writeFileSync(fd, payload); fsyncSync(fd); closeSync(fd); fd = undefined
       renameSync(temporary, path)
     }
+    warnTokenMode(path)
     return token
   } catch { return fallback }
   finally {
@@ -315,10 +397,37 @@ async function persistentToken(storeDir) {
 }
 
 // tools: the existing createKeyRuoTools() result. readStore without storeDir is an in-memory test seam.
+// One service per store+port inside this process. A host reload builds a new instance while the
+// old one still holds the port: without this registry the new instance either throws on a version
+// mismatch (the GUI then keeps serving the OLD page until magpie restarts) or becomes a follower
+// that polls every second forever. Retire the previous instances for the same store+port first.
+const activeServices = new Map()
+export function activeServiceCount() {
+  let total = 0
+  for (const set of activeServices.values()) total += set.size
+  return total
+}
 export async function startRedeemUI({ port = 3499, tools, storeDir, readStore, version = VERSION, gatewayPort = 3425, refreshHost, followerIntervalMs = 1000, bodyTimeoutMs = 15000, openCheckin = launchTelegramCheckin } = {}) {
   const requestedPort = port === 0 ? 0 : uiPortOf(port)
   if (!tools?.redeem_code?.execute || !tools?.redeem_history?.execute) throw new Error("KeyRuo UI 缺少兑换工具")
   const storeIdentity = createHash("sha256").update(resolve(String(storeDir || ".")).toLowerCase()).digest("hex")
+  const registryKey = requestedPort === 0 ? null : `${storeIdentity}:${requestedPort}`
+  const self = { close: async () => {} }
+  const deregister = () => {
+    if (!registryKey) return
+    const set = activeServices.get(registryKey)
+    if (!set) return
+    set.delete(self)
+    if (!set.size) activeServices.delete(registryKey)
+    if (!activeServices.size) cancelPendingFocus()
+  }
+  if (registryKey) {
+    let set = activeServices.get(registryKey)
+    if (!set) { set = new Set(); activeServices.set(registryKey, set) }
+    const previous = [...set]
+    set.add(self)
+    for (const entry of previous) { try { await entry.close() } catch { /* a dying peer must not block the new one */ } }
+  }
   const token = await persistentToken(storeDir)
   const pending = new Set()
   const journal = submissionJournal(storeDir, !!readStore && !storeDir)
@@ -375,10 +484,9 @@ export async function startRedeemUI({ port = 3499, tools, storeDir, readStore, v
         return res.end(page(token))
       }
       if (path === "/checkin" && req.method === "GET") {
-        // Entry-page path: a fixed, harmless action on loopback. No arbitrary URL parameter.
-        openCheckin()
+        // Page only: the launch runs through the token-gated POST this page fires on load.
         res.writeHead(200, { ...headers, "content-type": "text/html; charset=utf-8", "content-security-policy": CSP.replace("connect-src http://127.0.0.1:* http://localhost:*", `connect-src http://127.0.0.1:${actualPort} http://localhost:${actualPort}`) })
-        return res.end(checkinPage(actualPort))
+        return res.end(checkinPage(actualPort, token))
       }
       if (!path.startsWith("/api/")) return reply(404, { message: "入口不存在" })
       const origin = req.headers.origin
@@ -474,9 +582,11 @@ export async function startRedeemUI({ port = 3499, tools, storeDir, readStore, v
       await inflight
       if (owned) await new Promise(resolve => { server.close(resolve); server.closeIdleConnections?.() })
       owned = false
+      deregister()
     })()
     return closing
   }
+  self.close = close
   const watch = () => {
     if (closed || owned) return
     watcher = setTimeout(() => {
@@ -497,8 +607,8 @@ export async function startRedeemUI({ port = 3499, tools, storeDir, readStore, v
   let reused = false
   try { await listen() }
   catch (error) {
-    if (error.code !== "EADDRINUSE") throw error
-    if (!matches(await probe())) throw new Error(`KeyRuo 兑换端口 ${requestedPort} 已被其他服务或版本占用，请配置 uiPort`)
+    if (error.code !== "EADDRINUSE") { deregister(); throw error }
+    if (!matches(await probe())) { deregister(); throw new Error(`KeyRuo 兑换端口 ${requestedPort} 已被其他服务或版本占用，请配置 uiPort`) }
     reused = true
     watch()
   }

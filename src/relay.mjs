@@ -13,6 +13,8 @@
 //   O9  429 透传上游 Retry-After（鲁棒解析封顶 60，缺失回退 60）
 //   KR  TTFB 可注入（默认 75s）、SSE error-first + 仅"未终止残留"1MiB guard；
 //       200 错误信封/text/html 壳页归一；idle timeout 注入 OpenAI 形状错误 SSE + x-magpie 头。
+//   A6  传输层超时/网络分类只认 error.name / error.code（绝不靠 message 文案）；
+//       连接失败统一 errorResponse（503/504），不再裸 throw；opaqueredirect 归一 502。
 import { modelOfBody } from "./keys.mjs"
 import { isAbortError, abortError } from "./abort.mjs"
 import { ApiError, asApiError, errorResponse, errorResponseOf, retryAfterSeconds, isAuthCode, isCreditCode, isModelCode, CODES } from "./errors.mjs"
@@ -61,6 +63,30 @@ const mimeEssence = (ct) => String(ct ?? "").split(";")[0].trim().toLowerCase()
 const STRIP_HEADERS = ["content-length", "content-encoding", "transfer-encoding", "connection",
   "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "upgrade", "host"]
 const stripFraming = (headers) => { for (const k of STRIP_HEADERS) headers.delete(k); return headers }
+
+// A6：传输层错误分类只认 name/code（AJ 铁律：message 文案绝不可当分类依据）。
+// tag 可能被上游塞进 {toString:null,valueOf:null} 的敌意对象，安全归一后再比对。
+const safeTag = (v) => {
+  if (typeof v === "string") return v
+  if (v == null) return ""
+  try { return String(v) } catch { return "" }
+}
+const TIMEOUT_CODES = new Set([
+  "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT",
+  "ETIMEDOUT", "ESOCKETTIMEDOUT",
+])
+const NETWORK_CODES = new Set([
+  "UND_ERR_SOCKET", "ECONNRESET", "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN",
+  "ENETUNREACH", "EHOSTUNREACH", "EPIPE",
+])
+function transportClassOf(error) {
+  if (isAbortError(error)) return "abort"
+  const name = safeTag(error?.name)
+  const code = safeTag(error?.code).toUpperCase()
+  if (name === "TimeoutError" || TIMEOUT_CODES.has(code)) return "timeout"
+  if (NETWORK_CODES.has(code)) return "network"
+  return "unknown" // 其余连接层失败按网络不可达口径统一 503 errorResponse
+}
 
 // 敌意 code 安全归一：JSON.parse 可产出 {toString:null,valueOf:null}，裸 String() 抛 TypeError。
 // 不可强转的 code 一律 fail-closed 当错误码（绝不因抛错被 catch 吞成成功正文）。
@@ -419,7 +445,11 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, resolveToken, resolve
     let timer
     const abortPromise = new Promise((_, reject) => {
       ctrl.signal.addEventListener("abort", () => reject(ctrl.signal.reason ?? new Error("aborted")), { once: true })
-      timer = setTimeout(() => ctrl.abort(new Error("upstream TTFB timeout")), ttfbTimeoutMs)
+      // A6：内部 TTFB 超时打上 name=TimeoutError，分类只认 name/code，不靠文案。
+      timer = setTimeout(() => {
+        const e = Object.assign(new Error("upstream TTFB timeout"), { name: "TimeoutError" })
+        ctrl.abort(e)
+      }, ttfbTimeoutMs)
     })
     let won = false
     let fetchPromise
@@ -496,19 +526,23 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, resolveToken, resolve
       } catch (error) {
         // B1：只对 GET 的连接层失败重试一次；超时/取消/写端点绝不重试——
         // 对 /chat/completions 重发 = 双倍计费（contract.md §P3.5 自家铁律）
-        const isGet = method === "GET"
+        // A6：取消保持即时 499（isAbortError 只认 name/code，不毒化共享 inflight）；
+        // 超时 504，其余连接层失败统一 503 errorResponse，不再裸 throw（宿主只消费 Response）。
+        // 写请求「已提交/未提交」语义仍由上层工具/UI 负责，relay 不新增字段。
         if (request.signal.aborted || isAbortError(error)) return errorResponse(499, CODES.requestCancelled, "请求已取消")
-        const aborted = /timeout|abort/i.test(String(error?.message ?? ""))
-        if (aborted) {
-          // TTFB/取消真实 aborted：GET 连接错误可重试，但超时一律 504 出口（宿主识别）。
-          if (/timeout/i.test(String(error?.message ?? ""))) return errorResponse(504, CODES.upstream, "上游首字节超时")
-          throw error
-        }
-        if (attempt === 1 || !isGet) throw error
+        const kind = transportClassOf(error)
+        if (kind === "timeout") return errorResponse(504, CODES.upstream, "上游首字节超时")
+        const isGet = method === "GET"
+        if (attempt === 1 || !isGet) return errorResponse(503, CODES.upstream, "上游连接失败")
         await new Promise((r) => setTimeout(r, RETRY_DELAY_MS))
       }
     }
     if (!res) return errorResponseOf(asApiError(502, {}))
+
+    // A6：真实 Node/undici 下 redirect:"manual" 也可能返回 opaqueredirect
+    // （status 0、无头），3xx 分支永不命中；按 type 识别，归一为同口径 502 诊断。
+    if (res?.type === "opaqueredirect")
+      return errorResponse(502, CODES.upstream, "上游重定向（opaque redirect，已拦截，不跟随）")
 
     // redirect:"manual" 后上游 3xx 不再被跟随（防 Bearer 跨源泄漏 / SSRF）；归一为上游错误。
     if (res.status >= 300 && res.status < 400) {
