@@ -79,15 +79,24 @@ const readOwner = (lock) => {
     return j && typeof j === "object" && !Array.isArray(j) ? j : null
   } catch { return null }
 }
+// 统一安全数值闸（A5-lease-review）：owner 来自 JSON.parse，可产出 {toString:null,valueOf:null} 等敌意值；
+// 裸 Number() 对其 ToPrimitive 无可用 valueOf/toString 直接抛 TypeError，冒到外层 catch 会跳过死 pid 回收
+// → 永久 PANEL_SESSION_STORE_ERROR。只认有限 number 与非空白数字 string，其余一律 null 走默认
+// （ts→退回 mtime 计龄，leaseMs→默认 30s 租约），绝不抛、绝不用敌意值抬高阈值护死锁。
+const safeNum = (v) => {
+  if (typeof v === "number") return Number.isFinite(v) ? v : null
+  if (typeof v === "string" && v.trim() !== "") { const n = Number(v); return Number.isFinite(n) ? n : null }
+  return null
+}
 const lockIsStale = (lock, owner) => {
   const now = Date.now()
-  const ts = Number(owner?.ts)
+  const ts = safeNum(owner?.ts)
   const mtimeAge = () => { try { return now - statSync(lock).mtimeMs } catch { return null } }
-  let age = Number.isFinite(ts) && ts > 0 ? now - ts : mtimeAge()
+  let age = ts !== null && ts > 0 ? now - ts : mtimeAge()
   if (age === null) age = 0
   // 持有者租约（本次 timeoutMs）：超龄阈值须 ≥ 租约，否则慢持有者（刷新 hop 可 > 30s）被误回收 → 双写丢更新。
-  const lease = Number(owner?.leaseMs)
-  const staleMs = Math.max(LOCK_STALE_MS, Number.isFinite(lease) && lease > 0 ? Math.min(lease, LOCK_LEASE_CAP_MS) : 0)
+  const lease = safeNum(owner?.leaseMs)
+  const staleMs = Math.max(LOCK_STALE_MS, lease !== null && lease > 0 ? Math.min(lease, LOCK_LEASE_CAP_MS) : 0)
   if (age > staleMs) return true
   // 死 pid 回收：宽限计龄。age<0（时钟回拨/未来 ts）不可信 → 退回目录 mtime；仍不可信视为已过宽限，
   // 否则死主 + 未来 ts 会令锁永久瘫痪（age 恒负，永不超龄也永不满足宽限）。

@@ -27,6 +27,11 @@ KeyRuo（KEY RUO / api.keyruo.com）的 magpie provider 插件：把该站点的
 - 凭据读取器抛错/宿主取消 → `kept`（取消带 `cancelled:true`），不裸抛、不废账号；body 读取限时限量（1MiB 帽）
 - 超时（默认 15s，可注入）只给 `error`，不标 `expired`
 
+## v0.3.5 更新
+
+- **令牌锁崩溃回收（复审回归修复）**：`keyruo-ui-token.json.lock` 内写 owner.json（pid/ts/token，fsync）；死 pid（`kill(0)` 仅 ESRCH 判死，其余视活）与 ownerless 残留锁（mtime 30s 宽限）原子 rename 搬走，搬后复读 raw+ino+mtime 重判 stale、不符即恢复，释放精确比对 owner。首写窗口进程被杀不再让该配置目录的持久令牌永久退化为进程内随机值；valid-token 快路径保留。
+- **租约/时间戳安全数值闸（复审回归修复）**：panel-store `lockIsStale` 的 `leaseMs` 与同族 `ts` 统一 `safeNum`（只认有限 number/非空白数字 string，其余回退默认）——敌意 owner.json（`{toString:null,valueOf:null}`，JSON.parse 可产出）不再裸抛 TypeError 跳过死 pid 回收、永久 `PANEL_SESSION_STORE_ERROR`；活持有者租约保护、负 age 宽限、rename 原子搬走/复读放回语义不变。
+
 ## v0.3.4 更新
 
 - **持久门禁令牌（陷阱 #533 落地）**：UI 令牌持久化到配置目录 `keyruo-ui-token.json`（wx 首写者赢 + fsync；损坏文件在目录互斥锁内临时文件 rename 原子替换；目录不可写退化进程内令牌；有效令牌快路径不抢锁）。热接管/宿主重载后**已打开的旧页无需重新载入即可继续兑换**；仅令牌文件被替换或配置目录改变时才返回 `UI_TOKEN_STALE` 提示重载。令牌必须是真实字符串（`{"token":["64hex"]}` 这类类型混淆一律 403）。
@@ -122,7 +127,7 @@ magpie provider test keyruo
 ```powershell
 node --test --test-timeout=20000 tests/*.test.mjs
 node scripts/check.mjs
-node scripts/verify-release.mjs . v0.3.4 github:nircikt/magpie-keyruo#<sha>
+node scripts/verify-release.mjs . v0.3.5 github:nircikt/magpie-keyruo#<sha>
 ```
 
 ## 逆向依据

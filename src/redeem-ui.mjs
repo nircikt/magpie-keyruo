@@ -1,6 +1,6 @@
 // Desktop provider-panel transport. No credentials or redemption codes enter options or logs.
 import { createServer } from "node:http"
-import { readFileSync, readdirSync, mkdirSync, openSync, writeFileSync, fsyncSync, closeSync, renameSync, unlinkSync, rmdirSync } from "node:fs"
+import { readFileSync, readdirSync, mkdirSync, openSync, writeFileSync, fsyncSync, closeSync, renameSync, unlinkSync, rmdirSync, statSync } from "node:fs"
 import { randomBytes, createHash, timingSafeEqual } from "node:crypto"
 import { join, resolve } from "node:path"
 import { createRequire } from "node:module"
@@ -163,6 +163,45 @@ function submissionJournal(storeDir, inMemory) {
 // Shared by listeners using one store, including after a host reload. A directory mutex
 // serializes damaged-file repair; atomic publication prevents readers seeing partial JSON.
 const fallbackTokens = new Map()
+const TOKEN_LOCK_GRACE_MS = 30_000
+// Unknown liveness (permissions, transient read errors) is deliberately treated as live.
+function tokenLockSnapshot(lock) {
+  try {
+    const stat = statSync(lock)
+    let raw = null, owner = null
+    try { raw = readFileSync(join(lock, "owner.json"), "utf8"); owner = JSON.parse(raw) }
+    catch (error) { if (error.code !== "ENOENT" && !(error instanceof SyntaxError)) return null }
+    return { stat, raw, owner }
+  } catch { return null }
+}
+function staleTokenLock(snapshot) {
+  if (!snapshot) return false
+  const { owner, stat } = snapshot
+  if (Number.isInteger(owner?.pid) && owner.pid > 0) {
+    try { process.kill(owner.pid, 0); return false }
+    catch (error) { return error.code === "ESRCH" }
+  }
+  // Covers old mkdir-only locks and a crash between mkdir and publishing owner metadata.
+  return Date.now() - stat.mtimeMs > TOKEN_LOCK_GRACE_MS
+}
+function reclaimTokenLock(lock) {
+  const before = tokenLockSnapshot(lock)
+  if (!staleTokenLock(before)) return false
+  const moved = lock + ".stale-" + process.pid + "-" + randomBytes(12).toString("hex")
+  try { renameSync(lock, moved) } catch { return false }
+  const after = tokenLockSnapshot(moved)
+  const same = after && before.raw === after.raw && before.stat.ino === after.stat.ino && before.stat.mtimeMs === after.stat.mtimeMs
+  if (!same || !staleTokenLock(after)) {
+    // The observed lock was replaced/initialized before rename: restore, never delete it.
+    try { renameSync(moved, lock) } catch { /* A new owner already occupies the name; preserve the moved lock. */ }
+    return false
+  }
+  try {
+    if (after.raw !== null) unlinkSync(join(moved, "owner.json"))
+    rmdirSync(moved)
+    return true
+  } catch { return false }
+}
 async function persistentToken(storeDir) {
   const key = resolve(String(storeDir || "."))
   if (!fallbackTokens.has(key)) fallbackTokens.set(key, randomBytes(32).toString("hex"))
@@ -176,14 +215,21 @@ async function persistentToken(storeDir) {
   const existing = read()
   if (existing) return existing
   let locked = false, temporary, fd
+  const owner = JSON.stringify({ pid: process.pid, ts: Date.now(), token: randomBytes(24).toString("hex") })
   try {
     mkdirSync(storeDir, { recursive: true })
     for (let attempt = 0; attempt < 100; attempt++) {
-      try { mkdirSync(lock); locked = true; break }
-      catch (error) {
-        if (error.code !== "EEXIST") throw error
+      try {
+        mkdirSync(lock)
+        locked = true
+        fd = openSync(join(lock, "owner.json"), "wx", 0o600)
+        writeFileSync(fd, owner); fsyncSync(fd); closeSync(fd); fd = undefined
+        break
+      } catch (error) {
+        if (locked || error.code !== "EEXIST") throw error
         const winner = read()
         if (winner) return winner
+        if (reclaimTokenLock(lock)) continue
         await new Promise(resolve => setTimeout(resolve, 10))
       }
     }
@@ -207,7 +253,13 @@ async function persistentToken(storeDir) {
   finally {
     if (fd !== undefined) try { closeSync(fd) } catch {}
     if (temporary) try { unlinkSync(temporary) } catch {}
-    if (locked) try { rmdirSync(lock) } catch {}
+    if (locked) try {
+      // A live owner is never reclaimed, so only our exact owner record may release this name.
+      if (readFileSync(join(lock, "owner.json"), "utf8") === owner) {
+        unlinkSync(join(lock, "owner.json"))
+        rmdirSync(lock)
+      }
+    } catch {}
   }
 }
 
