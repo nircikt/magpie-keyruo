@@ -155,14 +155,20 @@ document.getElementById('launch-checkin').onclick=launch;
 
 function page(token) {
   return `<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>KeyRuo 兑换码</title>
-<style>${UI_STYLE}\nselect,input{height:27px}</style>
+<style>${UI_STYLE}</style>
 <body><label>兑换至<select id="account" aria-label="目标账号"><option value="">正在读取…</option></select></label><div id="hint" class="note"></div>
 <label>兑换码<input id="code" type="password" autocomplete="off" spellcheck="false" maxlength="${MAX_CODE_LENGTH}" placeholder="粘贴兑换码，不是 sk API key"></label>
-<div class="bar"><button id="redeem" type="button" disabled>确认兑换</button><button id="lookup" type="button" disabled>兑换历史</button><button id="reload" type="button">重新载入</button><a id="checkin" class="linkbtn" href="https://t.me/keyruobot" target="_blank" rel="noopener noreferrer">每日签到</a></div>
+<div class="bar"><button id="redeem" type="button" disabled>兑换</button><button id="lookup" type="button" disabled>兑换历史</button><button id="reload" type="button" class="ghost">重新载入</button><a id="checkin" class="linkbtn primary" href="https://t.me/keyruobot" target="_blank" rel="noopener noreferrer" role="button">每日签到</a></div>
 <p id="status" role="status" aria-live="polite"></p><div id="history" role="status" aria-live="polite"></div><p class="note footnote">兑换后余额自动更新 · 结果待核实时，请先查历史 · 每日签到在 Telegram 机器人内完成（打开后点「每日签到」）</p>
 <script>
 const TOKEN=${jsonEscape(token)};
 const $=id=>document.getElementById(id);let busy=false, ready=false;const uncertain=new Set();
+// The provider-card entry hands a pasted code over in the URL; fill it once, then drop it
+// from the address bar so it is not left in history/screenshots. Still an explicit confirm.
+const qs=(()=>{try{return typeof URLSearchParams==='function'?new URLSearchParams((typeof location!=='undefined'&&location&&location.search)||''):null}catch(e){return null}})();
+const seeded=qs?qs.get('code'):null;
+if(seeded){$('code').value=seeded;try{history.replaceState(null,'',location.pathname+(qs.get('view')?'?view='+encodeURIComponent(qs.get('view')):''))}catch(e){}}
+if(qs&&qs.get('view')==='redeem'){try{$('code').focus()}catch(e){}}
 const resize=()=>parent.postMessage({magpie:1,method:'size',params:{height:Math.min(560,Math.max(180,Math.ceil(document.body.getBoundingClientRect().height)))}},'*');
 new ResizeObserver(resize).observe(document.body);resize();
 function controls(){const a=$('account').value;$('redeem').disabled=busy||!ready||!a||!$('code').value.trim()||uncertain.has(a);$('lookup').disabled=busy||!ready||!a;$('account').disabled=busy;$('code').disabled=busy;$('reload').disabled=busy;}

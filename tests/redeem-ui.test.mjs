@@ -68,7 +68,7 @@ async function runPage(html, fetchImpl, base = "http://localhost:3499/") {
 
 test("page exposes manual reload and treats local 4xx as unsubmitted without uncertain lock", async t => {
   const f = await fixture(t)
-  assert.match(f.html, /<button id="reload" type="button">重新载入<\/button>/)
+  assert.match(f.html, /<button id="reload" type="button"(?: class="[^"]*")?>重新载入<\/button>/)
   for (const status of [400, 403, 409, 413, 415]) {
     let submits = 0
     const page = await runPage(f.html, async (url) => {

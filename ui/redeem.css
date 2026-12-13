@@ -1,4 +1,54 @@
-:root{color-scheme:light dark;--text:#4b4b53;--muted:#85858d;--border:#e3e3e8;--field:#fff;--soft:#f9f9fb;--hover:#f1f1f4;--primary:#55555f;--on-primary:#fff;--focus:#4f46e5;font-family:var(--magpie-font,"Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI","Microsoft YaHei",system-ui,sans-serif);font-size:13px;line-height:1.4;color:var(--text);background:transparent}
-*{box-sizing:border-box}body{margin:0;padding:12px;background:transparent}button,input,select{font:inherit;color:inherit}label{display:block;font-size:12px;color:var(--muted);margin:0 0 12px}label>input,label>select{display:block;margin-top:5px;color:var(--text)}select,input{width:100%;height:29px;font-size:12.5px;padding:0 9px;border:1px solid var(--border);border-radius:7px;background:var(--field);outline:none;box-shadow:0 1px 2px #00000003;transition:border-color .15s,box-shadow .15s}select{padding-right:28px}input::placeholder{color:var(--muted)}input:focus,select:focus{border-color:var(--focus);box-shadow:0 0 0 2px #a1a1aa1a}button{height:27px;font-size:12px;padding:0 10px;border:1px solid var(--border);border-radius:6px;background:var(--field);cursor:pointer;white-space:nowrap;transition:background .15s}button:hover:not(:disabled){background:var(--hover)}button:focus-visible{outline:2px solid var(--focus);outline-offset:2px}button:disabled{color:var(--muted);opacity:.55;cursor:default}.linkbtn{display:inline-flex;align-items:center;height:27px;font-size:12px;padding:0 10px;border:1px solid var(--border);border-radius:6px;background:var(--field);color:inherit;text-decoration:none;white-space:nowrap;transition:background .15s}.linkbtn:hover{background:var(--hover)}.linkbtn:focus-visible{outline:2px solid var(--focus);outline-offset:2px}#redeem{background:var(--primary);border-color:var(--primary);color:var(--on-primary)}#redeem:hover:not(:disabled){filter:brightness(.92)}#redeem:disabled{background:var(--soft);border-color:var(--border);color:var(--muted);opacity:1}#reload{color:var(--muted)}.bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:2px}.note{font-size:12px;color:var(--muted);margin:10px 0 0;line-height:1.6}#hint{margin:-7px 0 12px}#hint:empty,#status:empty,#history:empty{display:none}#status{white-space:pre-wrap;overflow-wrap:anywhere;margin:12px 0 0;padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:var(--soft);font-size:12px;line-height:1.65}#history{max-height:170px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;font-size:12px;line-height:1.9;color:var(--text);margin:12px 0 0;padding:10px 0 0;border-top:1px solid var(--border);font-variant-numeric:tabular-nums}.entry{padding:0}.entry #status{padding:0;border:0;background:none}.footnote{border-top:1px solid var(--border);padding-top:10px;margin-top:12px}
-@media(prefers-color-scheme:dark){:root{--text:#d4d4d8;--muted:#8e8e9a;--border:#393940;--field:#27272b;--soft:#2d2d32;--hover:#38383f;--primary:#dedee3;--on-primary:#27272b;--focus:#71717a}}
+/* KeyRuo panel — OmniAI zinc neutral system (same tokens as magpie-omniai 0.3.14).
+   One quiet solid primary (the host "保存" language), outline secondaries, ghost
+   tertiary; disabled = the same control at 45% opacity, never a washed-out palette.
+   This file is shared by the provider-card entry (ui/redeem.html) and the loopback
+   service page (src/redeem-ui.mjs injects it), so both surfaces stay one visual system. */
+:root{color-scheme:light dark;--text:#18181b;--muted:#71717a;--faint:#a1a1aa;--border:#e4e4e7;--field:#fff;--soft:#fafafa;--hover:#f4f4f5;--primary:#27272a;--on-primary:#fafafa;--ring:rgba(24,24,27,.10);font-family:var(--magpie-font,"Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI","Microsoft YaHei",system-ui,sans-serif);font-size:13px;line-height:1.45;color:var(--text);background:transparent}
+@media(prefers-color-scheme:dark){:root{--text:#fafafa;--muted:#a1a1aa;--faint:#71717a;--border:#3f3f46;--field:#27272a;--soft:#27272a;--hover:#3f3f46;--primary:#fafafa;--on-primary:#18181b;--ring:rgba(250,250,250,.14)}}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html,body{max-width:100%;overflow-x:clip}
+body{margin:0;padding:10px 12px}
+button,input,select{font:inherit;color:var(--text)}
+button{height:30px;padding:0 12px;border:1px solid var(--border);border-radius:8px;background:var(--field);font-size:12.5px;font-weight:500;cursor:pointer;white-space:nowrap;transition:background .12s,border-color .12s,opacity .12s}
+button:hover:not(:disabled){background:var(--hover)}
+button:active:not(:disabled){background:var(--soft)}
+button:disabled{opacity:.45;cursor:not-allowed}
+button:focus-visible,input:focus-visible,select:focus-visible,a:focus-visible{outline:none;border-color:var(--faint);box-shadow:0 0 0 3px var(--ring)}
+button.ghost{background:transparent;border-color:transparent;color:var(--muted);padding:0 8px}
+button.ghost:hover:not(:disabled){background:var(--hover);color:var(--text)}
+#redeem,#checkin,.linkbtn.primary{background:var(--primary);border-color:var(--primary);color:var(--on-primary)}
+#redeem:hover:not(:disabled),#checkin:hover:not(:disabled),.linkbtn.primary:hover{background:var(--primary);opacity:.88}
+input,select{height:30px;padding:0 10px;border:1px solid var(--border);border-radius:8px;background:var(--field);font-size:12.5px;width:100%}
+input::placeholder{color:var(--faint)}
+label{display:flex;flex-direction:column;gap:4px;margin:8px 0 0;font-size:12px;color:var(--muted)}
+.bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:10px 0;min-width:0}
+.bar>*{min-width:0}
+.linkbtn{display:inline-flex;align-items:center;justify-content:center;height:30px;padding:0 12px;border:1px solid var(--border);border-radius:8px;background:var(--field);font-size:12.5px;font-weight:500;color:var(--text);text-decoration:none;white-space:nowrap;transition:background .12s,opacity .12s}
+.linkbtn:hover{background:var(--hover)}
+.note{margin:6px 0;font-size:12px;color:var(--muted);overflow-wrap:anywhere}
+.note:empty{display:none}
+#hint{margin:6px 0 0}
+#status{margin:8px 0 0;font-size:12px;color:var(--text);white-space:pre-line;overflow-wrap:anywhere}
+#status:empty,#history:empty{display:none}
+#history{margin:8px 0 0;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--soft);font-size:12px;color:var(--muted);white-space:pre-line;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.footnote{margin-top:12px;padding-top:8px;border-top:1px solid var(--border);font-size:11px;color:var(--faint);line-height:1.6}
+/* provider-card entry: wide password field + submit on row 1, actions on row 2 —
+   same geometry as the OmniAI entry card. .entry sits on <body>, so its padding is
+   declared on body.entry; the field must not set width:100% (as a grid item that
+   resolves against the track and pushes the button out of the row). */
+body.entry{padding:8px 10px 10px}
+.entry .bar{display:grid;grid-template-columns:minmax(0,1fr) auto;column-gap:10px;row-gap:14px;margin:0;align-items:center}
+.entry input{width:auto;min-width:0;height:34px;border-radius:4px;padding:0 12px}
+/* omniai keeps exactly one solid control per entry row: 每日签到 is primary, 兑换 is the
+   outline submit beside the field, so its disabled state fades instead of turning grey. */
+.entry #redeem{height:34px;min-width:64px;border-radius:4px;background:var(--field);border-color:var(--border);color:var(--text)}
+.entry #redeem:hover:not(:disabled){background:var(--hover);opacity:1}
+.entry .entry-actions{grid-column:1/-1;display:flex;align-items:center;gap:10px}
+.entry button,.entry .linkbtn{flex:none;height:32px;border-radius:6px}
+.entry #checkin{min-width:96px}
+.entry #open{color:var(--faint)}
+.entry #open:hover:not(:disabled){color:var(--text)}
+.entry #status{margin:8px 0 0}
+.entry #checkinHint{margin:6px 0 0}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
