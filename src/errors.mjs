@@ -78,6 +78,28 @@ const normCode = (value) => {
   return s.replace(/^error_/, "")
 }
 
+// A3-2/A3-3：错误体的 code/message 可能是嵌套对象（{code:{code:...}} / {message:{text:...}}，
+// B8 已证实是真实上游形状）。先解包取文本，绝不 String() 成 "[object Object]"——
+// 否则诊断丢失、文案分类（余额不足/模型级）漏判、兜底 code 字段变垃圾。
+const codeTextOf = (value, depth = 0) => {
+  if (value && typeof value === "object") return depth < 4 ? codeTextOf(value.code ?? value.error ?? "", depth + 1) : ""
+  return String(value ?? "")
+}
+export const messageTextOf = (value, depth = 0) => {
+  if (typeof value === "string") return value
+  if (value && typeof value === "object") {
+    if (depth >= 4) return ""
+    for (const k of ["message", "text", "detail", "msg", "zh", "en"]) {
+      const t = messageTextOf(value[k], depth + 1)
+      if (t.trim()) return t
+    }
+    // 空对象/空数组没有诊断价值：返回空串，让后续候选（嵌套 error.message）顶上。
+    if (Object.keys(value).length === 0) return ""
+    try { return JSON.stringify(value) } catch { return "" }
+  }
+  return value == null ? "" : String(value)
+}
+
 // 精确限流码：与额度码严格分离；裸 429（无码）永远走 rate 文案，绝不写"余额不足"。
 const RATE_CODES = new Set([
   "rate_limit", "rate_limit_exceeded", "rate_limited", "rate_limit_reached",
@@ -120,8 +142,10 @@ export function isModelCode(code, msg = "") {
 // 先模型级、后账号级、再额度、最后服务端错误
 // opts.retryAfter：上游 Retry-After 头经 retryAfterSeconds() 归一后的秒数（O9）；缺省回退 60
 export function asApiError(status, payload, { retryAfter } = {}) {
-  const code = String(payload?.code ?? payload?.error?.code ?? payload?.error_code ?? "")
-  const msg = String(payload?.message ?? payload?.error?.message ?? payload?.error_msg ?? "")
+  const code = codeTextOf(payload?.code ?? payload?.error?.code ?? payload?.error_code)
+  // 逐个候选取第一个有文本的：顶层 message 是空对象/空串时不得挡住嵌套 error.message。
+  const msg = [payload?.message, payload?.error?.message, payload?.error_msg]
+    .map((v) => messageTextOf(v)).find((t) => t.trim()) ?? ""
 
   // 1) 模型级：只搁置模型，绝不动账号。
   if (isModelCode(code, msg))

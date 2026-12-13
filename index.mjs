@@ -19,7 +19,7 @@ import { createKeyDirectory } from "./src/key-directory.mjs"
 import { chooseKey } from "./src/keys.mjs"
 import { createRelay } from "./src/relay.mjs"
 import { createCatalogReader } from "./src/catalog.mjs"
-import { errorResponse, asApiError, isAuthCode, isCreditCode, isModelCode } from "./src/errors.mjs"
+import { errorResponse, asApiError, isAuthCode, isCreditCode, isModelCode, messageTextOf } from "./src/errors.mjs"
 import { PANEL_BASE, PANEL_TIMEOUT_MS, classifyPanelError, panelSignIn } from "./src/panel.mjs"
 import { createKeyRuoTools, storeDirOf } from "./src/tools.mjs"
 import { startRedeemUI } from "./src/redeem-ui.mjs"
@@ -61,20 +61,25 @@ export const KeyRuoPlugin = async (input, options) => {
     fetchImpl,
     endpoint: `${BASE}/models`,
     // B11：以上游字段覆盖静态 def——静态表声明的多模态/推理/reasoning 不因目录刷新静默降级
+    // A3-4：坏行不连坐——null/非对象/非字符串 id 的行跳过，绝不因一行畸形丢掉整个实测目录；
+    //       静态基表只认 own 属性（constructor/__proto__ 等原型名 id 不得继承 Object.prototype）。
     parse: (payload) => {
       const staticDefs = Object.fromEntries(MODEL_DEFS.map((d) => [d.id, d]))
+      const rows = (payload?.data ?? payload?.models ?? [])
       return Object.fromEntries(
-        (payload.data ?? payload.models ?? []).map((m) => {
-          const base = staticDefs[m.id] ?? {}
-          const def = {
-            ...base,
-            id: m.id,
-            name: pickText(m.display_name, m.name, base.name),
-            context: m.context ?? base.context,
-            output: m.output ?? base.output,
-          }
-          return [m.id, modelEntry(def, { dynamic: true })]
-        }),
+        (Array.isArray(rows) ? rows : [])
+          .filter((m) => m && typeof m === "object" && typeof m.id === "string" && m.id.trim())
+          .map((m) => {
+            const base = Object.hasOwn(staticDefs, m.id) ? staticDefs[m.id] : {}
+            const def = {
+              ...base,
+              id: m.id,
+              name: pickText(m.display_name, m.name, base.name),
+              context: m.context ?? base.context,
+              output: m.output ?? base.output,
+            }
+            return [m.id, modelEntry(def, { dynamic: true })]
+          }),
       )
     },
     log,
@@ -235,7 +240,8 @@ export const KeyRuoPlugin = async (input, options) => {
           try { u = JSON.parse(raw) } catch { u = null }
           const envelope = u && typeof u === "object" ? u : { message: raw?.slice(0, 200) }
           const err = asApiError(res.status, envelope)
-          const msg = String(envelope?.message ?? err.message ?? "KeyRuo usage 不可用")
+          // A3-2：message 可能是对象（{text:...}），解包取文本，绝不 String() 成 [object Object]
+          const msg = messageTextOf(envelope?.message) || err.message || "KeyRuo usage 不可用"
           if (res.status !== 200 || u === null) {
             if (err.code === "session_expired") return { signIn: "expired", error: msg, windows: [] }
             if (err.code === "model_unavailable") return { error: msg, windows: [] }

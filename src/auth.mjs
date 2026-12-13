@@ -18,7 +18,7 @@ export function normalizeToken(raw) {
 
 // 登录成功项：顶层 key/access，type 最后写（防 recordOf 的 type:"oauth" 覆盖成功项）
 export function successOf(creds) {
-  const { type: _ignored, ...rest } = creds   // 先剔除传入的 type
+  const { type: _ignored, ...rest } = creds ?? {}   // 先剔除传入的 type；null/undefined 不崩
   return {
     ...rest,
     type: "success",                       // ← 必须最后写：对象字面量中后者覆盖前者

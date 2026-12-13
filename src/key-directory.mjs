@@ -23,6 +23,10 @@ export function createKeyDirectory({ fetchImpl, timeoutMs, storeDir, log = () =>
   const cache = new Map()
   const pending = new Map()
   const modeWarned = new Set()
+  // A3-5 世代守卫：acctHash -> 最近一次发起 fetch 的 identity。重登后旧代际的 inflight
+  // 仍会完成（共享 fetch 不被取消），但它落盘时必须让位——否则旧快照覆盖新登录的快照，
+  // 重启后新代际 hydration 失配，旧账号（metadata 无 apiKeys）在 JWT 过期后丢 key 列表。
+  const latestByAccount = new Map()
   return async function resolve(auth, { signal } = {}) {
     if (signal?.aborted) throw abortError()
     const primary = tokenOf(auth)
@@ -54,6 +58,7 @@ export function createKeyDirectory({ fetchImpl, timeoutMs, storeDir, log = () =>
     if (signal?.aborted) throw abortError()
     // Stable per-account filename; generation checked inside, never in the name.
     const acctHash = sha256(auth?.accountId || primary || "")
+    latestByAccount.set(acctHash, identity)
     const file = storeDir ? join(storeDir, `${ACCT_PREFIX}${acctHash}.json`) : ""
     let saved
     if (file) {
@@ -73,7 +78,8 @@ export function createKeyDirectory({ fetchImpl, timeoutMs, storeDir, log = () =>
         ? apiKeyRecords({ key: result.keys.some(r => r.key === primary) ? primary : "",
             metadata: { apiKeys: result.keys } })
         : (hit?.records ?? saved ?? fallback)
-      if (result.ok && file) {
+      // A3-5：只有仍是本账号最新代际的 fetch 才允许落盘/清理；旧代际结果只回给调用方。
+      if (result.ok && file && latestByAccount.get(acctHash) === identity) {
         const tmp = `${file}.tmp-${randomUUID()}`
         try {
           mkdirSync(storeDir, { recursive: true })

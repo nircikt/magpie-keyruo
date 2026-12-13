@@ -6,6 +6,7 @@ import { join, resolve } from "node:path"
 import { createRequire } from "node:module"
 import { readAuthStore, accountRecords, credentialOf } from "./tools.mjs"
 import { MAX_CODE_LENGTH } from "./panel.mjs"
+import { maskCode, scrubCode, scrubValue } from "./mask.mjs"
 
 const VERSION = createRequire(import.meta.url)("../package.json").version
 const MARKER = "magpie-keyruo-redeem-ui"
@@ -23,7 +24,7 @@ const UI_STYLE = readFileSync(new URL("../ui/redeem.css", import.meta.url), "utf
 
 function page(token) {
   return `<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>KeyRuo 兑换码</title>
-<style>${UI_STYLE}</style>
+<style>${UI_STYLE}\nselect,input{height:27px}</style>
 <body><label>兑换至<select id="account" aria-label="目标账号"><option value="">正在读取…</option></select></label><div id="hint" class="note"></div>
 <label>兑换码<input id="code" type="password" autocomplete="off" spellcheck="false" maxlength="${MAX_CODE_LENGTH}" placeholder="粘贴兑换码，不是 sk API key"></label>
 <div class="bar"><button id="redeem" type="button" disabled>确认兑换</button><button id="lookup" type="button" disabled>兑换历史</button><button id="reload" type="button">重新载入</button></div>
@@ -155,7 +156,12 @@ export async function startRedeemUI({ port = 3499, tools, storeDir, readStore, v
     const allowedHosts = new Set([`127.0.0.1:${actualPort}`, `localhost:${actualPort}`])
     const headers = { "cache-control": "no-store", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer" }
     const reply = (status, value, extra = {}) => {
-      if (!res.destroyed) { res.writeHead(status, { ...headers, "content-type": "application/json; charset=utf-8", ...extra }); res.end(JSON.stringify(value)) }
+      if (!res.destroyed) {
+        const body = status >= 400 && status < 500 && value && typeof value === "object" && !Array.isArray(value)
+          ? { ...value, submitted: false } : value
+        res.writeHead(status, { ...headers, "content-type": "application/json; charset=utf-8", ...extra })
+        res.end(JSON.stringify(body))
+      }
     }
     if (!allowedHosts.has(req.headers.host)) return reply(403, { message: "Host 不匹配" })
     const path = new URL(req.url, `http://127.0.0.1:${actualPort}`).pathname
@@ -182,12 +188,18 @@ export async function startRedeemUI({ port = 3499, tools, storeDir, readStore, v
       const record = load().find(x => accountID(x.key) === opaqueID)
       if (!opaqueID || !record) return reply(400, { message: "请明确选择当前存在的 KeyRuo 账号" }, cors)
       const account = record.key
-      const publicResult = (result) => { const { accounts, ...rest } = result ?? {}; return { ...rest, account: opaqueID } }
+      const publicResult = (result, code = "") => {
+        const { accounts, ...rest } = result ?? {}
+        const sanitized = scrubValue(rest, code)
+        for (const key of ["message", "hint"]) if (typeof sanitized[key] === "string") sanitized[key] = scrubCode(sanitized[key], code)
+        return { ...sanitized, ...(code ? { code_masked: maskCode(code) } : {}), account: opaqueID }
+      }
       const ctrl = new AbortController()
       res.once("close", () => { if (!res.writableEnded) ctrl.abort() })
       const ctx = { directory: storeDir, abort: ctrl.signal }
       if (path === "/api/history") return reply(200, publicResult(await tools.redeem_history.execute({ account, limit: 10 }, ctx)), cors)
       if (typeof args.code !== "string") return reply(400, { message: "兑换码必须是字符串" }, cors)
+      if (!args.code || args.code.length > MAX_CODE_LENGTH) return reply(400, { message: `兑换码长度必须为 1–${MAX_CODE_LENGTH} 字符` }, cors)
       if (pending.has(account)) return reply(409, { message: "该账号正在兑换，请等待当前结果" }, cors)
       const hash = createHash("sha256").update(JSON.stringify([account, args.code])).digest("hex")
       const previous = journal.claim(hash)
@@ -197,7 +209,7 @@ export async function startRedeemUI({ port = 3499, tools, storeDir, readStore, v
         let result
         try { result = await tools.redeem_code.execute({ account, code: args.code }, ctx) }
         catch { result = { success: false, ambiguous: true, do_not_retry: true, message: "兑换处理意外结束，请先查兑换历史确认结果" } }
-        result = publicResult(result)
+        result = publicResult(result, args.code)
         if (result.success) result.host_refresh = notifyRefresh()
         try { journal.finish(hash, result) }
         catch { /* Keep the original durable pending claim: persistence failure must never permit a retry. */ }

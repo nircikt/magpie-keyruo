@@ -107,8 +107,12 @@ async function sniffBusinessError(res, signal, ms) {
     const codeIsBad = code !== undefined && code !== null && !SUCCESS_CODES.has(String(code).toLowerCase())
     const errObjIsBad = payload?.error && typeof payload.error === "object" &&
       !!(payload.error.message || payload.error.code)
-    if (codeIsBad || errObjIsBad || payload?.success === false || payload?.ok === false)
-      return asApiError(502, payload, { retryAfter: retryAfterSeconds(res.headers.get("retry-after")) })
+    // 字符串 error 信封（{"error":"..."}）同样是错误，绝不因不是对象就当成功正文。
+    const errStrIsBad = typeof payload?.error === "string" && payload.error.trim() !== ""
+    if (codeIsBad || errObjIsBad || errStrIsBad || payload?.success === false || payload?.ok === false) {
+      const body = errStrIsBad && payload?.message === undefined ? { ...payload, message: payload.error } : payload
+      return asApiError(502, body, { retryAfter: retryAfterSeconds(res.headers.get("retry-after")) })
+    }
   } catch { /* 不是 JSON：走下面的壳页嗅探 */ }
   // P1-7：上游 200 返回 text/html 壳页（限流页/网关错误页）必须归一 502 + 诊断，绝不假绿透传。
   const ct = (res.headers.get("content-type") ?? "").toLowerCase()
@@ -141,7 +145,9 @@ function sseErrorChunk(err) {
 function sseFrameError(payload, rawStatus = 200) {
   if (!payload || typeof payload !== "object") return null
   const code = payload?.code ?? payload?.error_code ?? payload?.error?.code
-  const msg = payload?.message ?? payload?.error?.message ?? payload?.error_msg
+  // 字符串 error（{"error":"..."}）与对象 error 同口径：参与认证/额度判定与归一。
+  const errStr = typeof payload?.error === "string" ? payload.error.trim() : ""
+  const msg = payload?.message ?? (errStr || payload?.error?.message) ?? payload?.error_msg
   let status = Number.isInteger(payload?.status) ? payload.status : rawStatus
   if (isAuthCode(code, msg)) status = 401
   else if (isCreditCode(code, msg)) status = 402
@@ -149,6 +155,7 @@ function sseFrameError(payload, rawStatus = 200) {
   if (payload?.error && typeof payload.error === "object" &&
       (payload.error.message || payload.error.code || payload.error.type))
     return asApiError(status, payload)
+  if (errStr) return asApiError(status, { ...payload, message: payload?.message ?? errStr })
   if (isAuthCode(code, msg) || isCreditCode(code, msg) || isModelCode(code, msg))
     return asApiError(status, payload)
   if (code !== undefined && code !== null && !SUCCESS_CODES.has(String(code).toLowerCase()))

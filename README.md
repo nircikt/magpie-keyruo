@@ -25,6 +25,18 @@ KeyRuo（KEY RUO / api.keyruo.com）的 magpie provider 插件：把该站点的
 - 401 + 精确认证码（`API_KEY_REQUIRED` / `INVALID_API_KEY` / `API_KEY_DISABLED`）→ `signIn:"expired"`；401 非认证码只给 error；403/5xx/额度不可读 → `signIn:"kept"`，绝不标 expired
 - 超时（默认 15s，可注入）只给 `error`，不标 `expired`
 
+## v0.3.2 更新
+
+- 字符串 `error` 信封（`{"error":"..."}`，JSON 与 SSE）归一为真实错误，不再当成功正文；认证/额度文案照常升格。
+- 错误体 `message`/`code` 为嵌套对象时解包取文本（`{message:{text:...}}` / `{code:{code:...}}`），诊断不丢、文案分类不漏、兜底 code 不变 `[object Object]`。
+- 兑换历史在上游无视 `page_size` 超发时仍按 `limit` 截断（去重后），守住「最近 limit 条」契约。
+- 脱敏正则轮改用函数 replacer：掩码首尾含 `$&`/`` $` ``/`$'` 时不再展开回泄码芯。
+- 面板会话 sidecar 空文件/纯空白按「无会话」处理、剥 UTF-8 BOM，与宿主读取层同口径，不再误判损坏砖死刷新；Windows 上 0600 未生效时如实告警一次。
+- `successOf(null/undefined)` 不再抛 TypeError。
+- 动态目录坏行不连坐（null/非对象/非字符串 id 跳过），原型名 id（constructor/`__proto__`）不继承静态基表。
+- key 快照写回加世代守卫：重登后旧代际 inflight 不得覆盖新登录快照。
+- 兑换 UI 前置拒绝超长/空码（工具零执行、`submitted:false`），工具结果递归脱敏并附统一 `code_masked`；输入/下拉高度对齐宿主 27px。
+
 ## v0.3.1 更新
 
 - SSE 首事件等待响应取消与超时；统一解析首分片和后续分片，检查同分片多个事件、半帧、EOF 末帧，支持 LF/CRLF/CR 与 `data:` 无空格。
@@ -85,7 +97,7 @@ magpie provider test keyruo
 ```powershell
 node --test --test-timeout=20000 tests/*.test.mjs
 node scripts/check.mjs
-node scripts/verify-release.mjs . v0.3.1 github:nircikt/magpie-keyruo#<sha>
+node scripts/verify-release.mjs . v0.3.2 github:nircikt/magpie-keyruo#<sha>
 ```
 
 ## 逆向依据

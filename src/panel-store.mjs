@@ -1,6 +1,6 @@
 // 插件独立会话存储：绝不写宿主 plugin-auth.json。
 import { createHash, randomUUID } from "node:crypto"
-import { copyFileSync, existsSync, readFileSync, renameSync, rmSync, writeFileSync, constants } from "node:fs"
+import { copyFileSync, existsSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, constants } from "node:fs"
 import { mkdir, rmdir } from "node:fs/promises"
 import { dirname, join } from "node:path"
 
@@ -16,7 +16,10 @@ const problem = (code) => Object.assign(new Error(code === "PANEL_SESSION_STORE_
 function read(file) {
   if (!existsSync(file)) return { version: 1, accounts: {} }
   try {
-    const j = JSON.parse(readFileSync(file, "utf8"))
+    // 与宿主读取层同口径：剥 BOM（Windows 记事本重写会加）；空文件=无已存会话，不是损坏。
+    const raw = readFileSync(file, "utf8").replace(/^\uFEFF/, "")
+    if (raw.trim() === "") return { version: 1, accounts: {} }
+    const j = JSON.parse(raw)
     if (j?.version !== 1 || !j.accounts || typeof j.accounts !== "object" || Array.isArray(j.accounts)) throw new Error()
     for (const item of Object.values(j.accounts)) {
       if (!item || typeof item.generation !== "string" || typeof item.token !== "string" || !item.token || typeof item.refresh !== "string") throw new Error()
@@ -28,6 +31,7 @@ export function storedSession(hostFile, account, generation, original) {
   const item = read(pathOf(hostFile)).accounts[account]
   return item?.generation === generation ? { ...original, ...item } : original
 }
+const modeWarned = new Set()
 function save(file, data) {
   const tmp = `${file}.tmp-${randomUUID()}`
   try {
@@ -35,6 +39,13 @@ function save(file, data) {
     if (existsSync(file)) copyFileSync(file, `${file}.bak-${Date.now()}-${randomUUID()}`, constants.COPYFILE_EXCL)
     writeFileSync(tmp, JSON.stringify(data, null, 2), { encoding: "utf8", mode: 0o600 })
     renameSync(tmp, file)
+    // Windows 不执行 0600：权限位实际泄露时如实告警一次（同 key-directory 的 AE15 口径），绝不假装已保护。
+    try {
+      if ((statSync(file).mode & 0o077) && !modeWarned.has(file)) {
+        modeWarned.add(file)
+        process.emitWarning(`面板会话文件在当前平台可被其他用户读取（0600 未生效）: ${file}`, "KeyRuoPanelStoreWarning")
+      }
+    } catch { /* stat 失败不影响保存结果 */ }
     return true
   } catch { return false }
   finally { try { rmSync(tmp, { force: true }) } catch { /* 保存失败仍由 persisted:false 报告 */ } }

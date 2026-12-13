@@ -4,6 +4,8 @@
 //      不敏感两种方式替换，服务端 message/notes 回显整码时也不会泄漏。
 //   R6 红队：短码（<=8）不再保留任何字符；scrubCode 增加「分隔符弹性」匹配
 //      （KR-TEST / KR TEST / KRTEST 都能换掉）；maskCode 只接受字符串，对象绝不 String()。
+//   A3-1 正则替换轮改用函数 replacer：mask 保留的首尾字符可能含 $&/$`/$'，
+//      字符串 replacement 会把它们当替换模式展开（$& = 匹配到的码本身 → 码芯回泄）。
 
 const STAR = "*"
 const FULL_MASK = STAR.repeat(6)
@@ -40,7 +42,7 @@ export function scrubCode(value, code) {
   let out = value.split(code).join(mask)
   for (const pattern of variantsOf(code)) {
     try {
-      out = out.replace(new RegExp(pattern, "gi"), mask)
+      out = out.replace(new RegExp(pattern, "gi"), () => mask)
     } catch {
       // 正则构造失败（极端码）：字面量那一轮已经处理过
     }

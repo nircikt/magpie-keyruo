@@ -667,6 +667,8 @@ export function createKeyRuoTools({
             seen.add(key)
           }
           items.push(item)
+          // 上游可能无视 page_size 超发：去重后仍按 limit 截断，守住「最近 limit 条」契约。
+          if (items.length >= limit) break
         }
         return {
           success: true,
