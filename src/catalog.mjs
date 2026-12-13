@@ -18,6 +18,19 @@ const CATALOG_TIMEOUT_MS = 10_000
 
 // B5：日志与缓存只认 hash，原始 token 不落盘不留存
 const hashKey = (t) => createHash("sha256").update(String(t ?? "")).digest("hex").slice(0, 16)
+// 缓存里的模型条目含嵌套 capabilities/limit/api 对象：直接交出去后调用方（或宿主）
+// 改一个嵌套字段就污染所有账号共享的缓存，且 read()/readMany() 两路必须同口径。
+// 只克隆普通对象/数组，函数/符号等非常规值原样保留（不抛、不吞）。
+const cloneModel = (value, depth = 0) => {
+  if (value === null || typeof value !== "object" || depth > 8) return value
+  if (Array.isArray(value)) return value.map((item) => cloneModel(item, depth + 1))
+  const out = {}
+  for (const key of Object.keys(value)) {
+    // 上游键（含 __proto__/constructor）一律按自有数据属性写入：裸赋值会改写原型并丢字段（AF4）。
+    Object.defineProperty(out, key, { value: cloneModel(value[key], depth + 1), enumerable: true, writable: true, configurable: true })
+  }
+  return out
+}
 
 export function createCatalogReader({ fetchImpl, endpoint, parse, log = () => {}, getHeaders = null }) {
   const cache = new Map()       // hashKey -> {at, models}
@@ -37,7 +50,7 @@ export function createCatalogReader({ fetchImpl, endpoint, parse, log = () => {}
     if (signal?.aborted) throw abortError()
     const now = Date.now()
     const hit = cache.get(key)
-    if (hit && now - hit.at < OK_TTL) return hit.models
+    if (hit && now - hit.at < OK_TTL) return cloneModel(hit.models)
     const failAt = failures.get(key)
     if (failAt && now - failAt < FAIL_TTL) return null      // 失败短 TTL 内直接兜底
     if (inflight.has(key)) return raceAbort(inflight.get(key), signal)
@@ -101,10 +114,10 @@ export function createCatalogReader({ fetchImpl, endpoint, parse, log = () => {}
         }
         const models = parse(payload)
         if (!models || Object.keys(models).length === 0) throw new Error("catalog empty")
-        cache.set(key, { at: Date.now(), models })
+        cache.set(key, { at: Date.now(), models: cloneModel(models) })
         failures.delete(key)
         prune()                               // P-d：成功路径也回收（只修失败路径 = 纯成功负载无界增长）
-        return models
+        return cloneModel(models)
       } catch (error) {
         // B5：日志只打 hash key，绝不打原始 token
         log(`catalog failed for ${key}: ${error?.message ?? error}`)
@@ -138,7 +151,7 @@ export function createCatalogReader({ fetchImpl, endpoint, parse, log = () => {}
         for (const [id, model] of Object.entries(live)) {
           if (owners.has(id)) continue
           owners.set(id, record.key)
-          models[id] = { ...model, ...(Number.isFinite(record.rate) ? { rate: record.rate } : {}) }
+          models[id] = { ...cloneModel(model), ...(Number.isFinite(record.rate) ? { rate: record.rate } : {}) }
         }
       }
       return { models: owners.size ? models : modelsForProvider(), owners }

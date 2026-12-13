@@ -61,7 +61,8 @@ const pickText = (...values) => {
 //     裸 Number(v) 抛 TypeError 炸整个插件注册；布尔 true 也不得被吞成 1ms。一律 fail-closed 回退。
 const positiveMs = (v, fallback) => {
   const n = typeof v === "number" ? v : (typeof v === "string" && v.trim() !== "" ? Number(v) : NaN)
-  return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback
+  // AG6：>2^31-1 的 setTimeout 会被 Node 夹成 1ms，健康 usage 请求被误判超时；统一上夹。
+  return Number.isFinite(n) && n > 0 ? Math.min(Math.floor(n), 2_147_483_647) : Math.min(fallback, 2_147_483_647)
 }
 
 export const KeyRuoPlugin = async (input, options) => {
@@ -285,13 +286,22 @@ export const KeyRuoPlugin = async (input, options) => {
           let raw = ""
           let reader
           let capped = false
+          // A4：res.text()/reader.read() 都不接 fetch signal。宿主取消或内部超时后
+          // 必须把「读 body」这一步也 race 掉并主动 cancel，否则 headers 已到、body 永挂时
+          // work 继续占着上游连接与 reader（取消/超时只是让调用方提前返回的假象）。
+          const abortedBody = new Promise((_, reject) => {
+            const fail = () => reject(Object.assign(new Error("usage body aborted"), { name: "AbortError" }))
+            if (merged.aborted) fail()
+            else merged.addEventListener("abort", fail, { once: true })
+          })
+          abortedBody.catch(() => {})
           try {
             reader = res.body?.getReader()
             if (reader) {
               const chunks = []
               let bytes = 0
               while (bytes < 1024 * 1024) {
-                const { value, done } = await reader.read()
+                const { value, done } = await Promise.race([reader.read(), abortedBody])
                 if (done) break
                 if (value?.byteLength) {
                   const part = value.subarray(0, 1024 * 1024 - bytes)

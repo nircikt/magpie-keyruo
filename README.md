@@ -27,6 +27,47 @@ KeyRuo（KEY RUO / api.keyruo.com）的 magpie provider 插件：把该站点的
 - 凭据读取器抛错/宿主取消 → `kept`（取消带 `cancelled:true`），不裸抛、不废账号；body 读取限时限量（1MiB 帽）
 - 超时（默认 15s，可注入）只给 `error`，不标 `expired`
 
+## v0.4.1 更新
+
+0.4.0 只补了 `/v1/responses` 桥，其它模块从未做过体系化审计。本轮四路独立审计 + 主控自审，先复现再修（新增 5 个审计套件 120 条用例，全部先红后绿）。**不改任何导出名/签名，宿主侧无迁移动作。**
+
+**桥接传输（`src/relay.mjs` 单主重写）**
+- 预检与正文原来各用一个 `TextDecoder`：跨阶段的多字节 UTF-8、半截 SSE 事件会静默丢字。现在整个生命周期一个 reader + 一个 decoder + carry 跨阶段保留，EOF 冲刷 `"\n\n"`，16 MiB 硬上限。
+- EOF 缺 `response.completed` 不再当成功（原来回 200 空回答）→ `502 上游流提前结束，缺少完成事件`。
+- `completed` 到达后立即取消上游（原来继续读，白烧额度）；下游 `cancel` 反向传导到上游；`pull` 在已 `settled` 后不再入队（否则取消后抛未处理异常）。
+- 空闲预算改成全局累计：keepalive 注释与碎片不再无限续期（单字节切分也不会拖死）。
+- 错误分层：迟到 429 保 429 + `retry-after`（原来降级 502），精确认证码/裸 401 升 401 `session_expired`，模型级文案绝不误标账号失效。
+- **上游改回整包 JSON 也能翻**：原来直接漏 `object:"response"` 给 chat 客户端（内容与形状全错），现在 SSE/JSON 两路都翻译，流式客户端照旧拿 `chat.completion.chunk` + `[DONE]`。
+- 客户端 `stream:"true"` 字符串按 truthy 归一（原来当非流式，客户端等 SSE 等到空回答）。
+
+**Responses 协议（`src/responses.mjs`，32 处）**
+- SSE 解析：未冲刷 data 行跨 chunk 保真（原来完整 data 行与终止空行分属两个 chunk 时整条事件被丢）、CR-only 行尾、BOM、CRLF 跨 chunk；已终止的畸形 JSON 注入 `invalid_sse_data` 哨兵，不再伪装成功。
+- 响应翻译：多内容索引按 `(output_index,content_index)` 去重（原来全局 `emittedText` 吞掉第二个输出项正文）；工具调用按 `item_id/call_id` 双别名去重与收口（`output_item.done(function_call)` 原来被忽略 → 参数丢失；`arguments.done` 有片段就跳过 → 截断参数当成功）；`refusal`/`reasoning` done-only 兜底；`chunk()` 用真实上游 `id/model/created`。
+- 请求映射：数组 body、NaN `temperature/top_p`、`reasoning_effort` 对象、`max_output_tokens` 布尔/数组、`tools.parameters` 非对象、无名 tool_call/无 `call_id` 孤儿子调用、非字符串 image_url 等畸形输入全部闸掉。
+- `usage` 不再把 `{}`/垃圾/负数编造成 0（毒化路由与空回答闸）。
+
+**账号/目录/工具（`index.mjs`、`src/catalog.mjs`、`src/panel.mjs`、`src/tools.mjs`）**
+- 面板 `fetch` 忽略 abort 时超时永挂 → `raceSignal`；`usage` 超时/取消现在连 body reader 一起 cancel（原来泄漏）。
+- catalog 缓存深克隆（原来按引用外泄，改一处污染所有账号）；`code:0,data:[]` 空列表权威成功、非列表形状判 `bad_body`。
+- 超时旋钮 >2^31-1 被 Node 夹成 1ms 的健康请求误判 → 统一上夹 `2_147_483_647`。
+- 敌意 JSON `{toString:null,valueOf:null}` 不再崩登录/工具（`safeText` 取代可达的裸 `String()`）。
+
+**基础层（`keys/errors/abort/provider/key-directory/mask`）**
+- `modelOfBody` 剥 BOM，模板串/控制字符/>256 字符一律空串走 400 闸（原来原样进路由、缓存键、日志）。
+- `errorResponseOf(null)` 不再 TypeError，`retry-after: NaN` 不再写出；`isAuthCode` 补 `Invalid API key` / `Incorrect API key provided` 词序变体（200 信封里的会话失效原来降级成 400）。
+- `abort.mjs` 支持信号数组合并、鸭子类型 signal 不再同步 TypeError；`provider.mjs` 的 `rate:"0.75"`/`toolcall:"false"`/`input:"text"`（字符串展开污染五模态）等漏进注册表的脏值全部闸掉；`key-directory.mjs` 一个敌意 `accountId` 不再连坐跳过所有正常账号的轮换采纳。
+- `mask.mjs`：sk-/Bearer/JWT/手机号（含 +86/空格/短横变体）无条件脱敏，短码分隔符弹性不再把 `abracadabra` 血洗成 `******racad******ra`。
+
+**UI 兑换（`src/redeem-ui.mjs`）**
+- 写操作双闸：origin 白名单（`null`/本端口 loopback）+ 64-hex 令牌。伪造 `Origin: https://evil.example` 带正确令牌 → 403，另一回环端口 → 403，`null` + 错令牌 → 403（原来只要拿到令牌就能跨站写）。
+- `close` 等前代永不 binding 的 8s 挂起修掉（启动期可取消、返回注册表同一句柄）。
+- 签到 referrer 校验改精确等于本站 `/`（`origin+'9/'`、`'@evil/'` 原来都能自动唤起），并给显式手动唤起按钮；`referrer-policy: same-origin`。
+
+**实测**（本机 2026-12-13）
+- `node --test 'tests/*.test.mjs'` → **688/688 通过**（0.4.0 时 588 条里已有 4 红）；`node scripts/check.mjs` → **477/477 通过**。
+- 活体（源码直连真 key，OpenAI 专线）：非流式 `200 content:"pong"`；流式 `200` 4 帧 + `[DONE]` 无错误帧；带 `tools` `200 finish_reason:"tool_calls"` + `get_weather{"city":"Beijing"}`。
+- 网关 E2E（`POST /v1/chat/completions`）：`200 pong`；SSE 10 帧 + `[DONE]`、无 error。
+
 ## v0.4.0 更新
 
 **KeyRuo 停用了 `/v1/chat/completions`（OpenAI 专线）**，直接调用返回 `400 chat_completions_disabled`，要求改用 `/v1/responses`；并且只接受「交互式编程客户端」形状的请求（非流式请求一律 `400 请求被拒绝`，缺客户端标识则 `403 client_not_allowed`）。旧版本因此在面板「测试模型」和任何 chat 调用上直接报错。

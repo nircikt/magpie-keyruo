@@ -36,12 +36,21 @@ export const numOrNull = (v) => {
   return null
 }
 
+// 敌意 JSON 安全文本闸：JSON.parse 可产出 {toString:null,valueOf:null}，裸 String() 抛
+// "Cannot convert object to primitive value" 崩掉登录/工具（上游响应与凭据文件都可达）。
+// 只认 string 与有限 number，其余一律 ""，绝不 ToPrimitive。
+export const safeText = (v) => (typeof v === "string" ? v : typeof v === "number" && Number.isFinite(v) ? String(v) : "")
+
 // 敌意选项/参数统一数值闸（A5-N1）：只认 string/finite number；bool/object/null/空白 → fallback。
 // 绝不裸 Number(v)：{toString:null} 会 TypeError 崩调用方（panelRequest/createKeyRuoTools 直接注入可达）。
 // 0/负 → fallback：超时旋钮 0 语义是「用默认」而非「禁用」，与 tools hopCap/budget 同口径。
+// AG6：setTimeout 只接受 32 位有符号整数，>2^31-1 会被 Node 夹成 1ms（TimeoutOverflowWarning），
+// 健康请求被误判超时/取消。所有超时旋钮统一上夹 2^31-1，fallback 同样夹（调用方可能传敌意默认值）。
+export const MAX_TIMER_MS = 2_147_483_647
 export const positiveMs = (v, fallback) => {
   const n = numOrNull(v)
-  return n !== null && n > 0 ? n : fallback
+  const pick = n !== null && n > 0 ? n : fallback
+  return Math.min(Math.floor(numOrNull(pick) ?? PANEL_TIMEOUT_MS), MAX_TIMER_MS)
 }
 
 // 把 promise 与 signal 竞速：signal  abort 即拒绝（AbortError），让上层归一 timedOut/aborted。
@@ -129,12 +138,13 @@ export async function panelRequest({
     ctrl.abort(new Error("panel timeout"))
   }, Math.max(1, positiveMs(timeoutMs, PANEL_TIMEOUT_MS)))
   try {
-    const res = await fetchImpl(`${panelBase}${path}`, {
+    if (merged.aborted) throw Object.assign(new Error("请求已取消"), { name: "AbortError" })
+    const res = await raceSignal(Promise.resolve().then(() => fetchImpl(`${panelBase}${path}`, {
       method,
       headers,
       ...(payload !== undefined ? { body: payload } : {}),
       signal: merged,
-    })
+    })), merged)
     const { text, truncated } = await readBody(res, MAX_BODY_BYTES, merged)
     let json = null
     try {
@@ -408,7 +418,7 @@ export function expiresAtOf(data, now = Date.now()) {
 }
 
 export async function loginWithPassword({ email, password, fetchImpl, signal, timeoutMs, panelBase = PANEL_BASE, ua = PANEL_UA } = {}) {
-  const mail = String(email ?? "").trim()
+  const mail = safeText(email).trim()
   const pass = typeof password === "string" ? password : ""
   if (!mail || !pass) return { ok: false, failure: { error_category: "INVALID", code: "CREDENTIALS_REQUIRED", message: "请填写面板邮箱和密码", retryable: false, http_status: null, hint: "需要邮箱 + 密码" } }
   const result = await panelRequest({
@@ -510,7 +520,7 @@ export function pickApiKeys(data) {
   const out = []
   const seen = new Set()
   for (const item of list) {
-    const status = String(item.status ?? item.state ?? "").trim().toLowerCase()
+    const status = safeText(item.status ?? item.state).trim().toLowerCase()
     if (["disabled", "inactive", "revoked", "deleted", "expired"].includes(status)) continue
     if (item.is_active === false || item.isActive === false || item.active === false) continue
     const value = item.key ?? item.api_key ?? item.apiKey ?? item.token ?? item.value ?? item.secret
@@ -580,7 +590,12 @@ export async function fetchRedeemHistory({ token, ua, limit = 10, fetchImpl, sig
     timeoutMs,
     panelBase,
   })
-  const failure = failureOf(result)
+  const data = result.json?.data
+  const hasList = Array.isArray(data) || (data && typeof data === "object" &&
+    ["items", "keys", "list", "records", "results"].some(key => Array.isArray(data[key])))
+  let failure = failureOf(result)
+  if (failure?.code === "EMPTY_DATA" && hasList) failure = null
+  if (!failure && !hasList) failure = { kind: "bad_body", message: "兑换历史列表结构异常", httpStatus: result.httpStatus }
   if (failure) {
     if (failure.aborted) return { ok: false, aborted: true, failure: { error_category: "INVALID", code: "CANCELLED", message: "请求已取消", http_status: null, retryable: false }, message: "请求已取消", items: [] }
     const cls = classifyPanelError(failure, { method: "GET" })
@@ -593,7 +608,7 @@ export async function fetchRedeemHistory({ token, ua, limit = 10, fetchImpl, sig
 // 因此这里就是唯一的一次性登录动作——一次 POST + 一次 GET，无轮询，秒回形状。
 export async function panelSignIn({ inputs, fetchImpl, signal, timeoutMs, panelBase = PANEL_BASE } = {}) {
   if (signal?.aborted) return failedOf("登录已取消")
-  const email = String(inputs?.email ?? "").trim()
+  const email = safeText(inputs?.email).trim()
   const password = typeof inputs?.password === "string" ? inputs.password : ""
   if (!email || !password) return failedOf("请填写 KeyRuo 面板邮箱和密码（密码不会写入日志或凭据元数据）")
   const login = await loginWithPassword({ email, password, fetchImpl, signal, timeoutMs, panelBase })
@@ -611,10 +626,10 @@ export async function panelSignIn({ inputs, fetchImpl, signal, timeoutMs, panelB
   return successOf({
     key: keys.key,
     accountId,
-    uid: String(user.id ?? user.uid ?? user.user_id ?? email),
+    uid: safeText(user.id ?? user.uid ?? user.user_id) || email,
     metadata: {
       email,
-      name: String(user.name ?? user.username ?? user.nickname ?? "").slice(0, 120),
+      name: safeText(user.name ?? user.username ?? user.nickname).slice(0, 120),
       // 全部分组 key（claude专线 / gpt专线 …）：目录按 key 并集，聊天按模型归属选 key。
       // 与 key 同等敏感，只进宿主凭据文件，不进日志/页面/工具返回值。
       apiKeys: keys.keys,
@@ -622,7 +637,7 @@ export async function panelSignIn({ inputs, fetchImpl, signal, timeoutMs, panelB
       panelRefresh: login.refreshToken,
       panelExpiresAt: login.expiresAt,
       panelUa: PANEL_UA,
-      panelUserId: String(user.id ?? user.uid ?? ""),
+      panelUserId: safeText(user.id ?? user.uid),
       panelBalance: numOrNull(user.balance),
       panelConcurrency: numOrNull(user.concurrency ?? user.concurrent),
       panelLoginAt: Date.now(),

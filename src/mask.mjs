@@ -10,14 +10,25 @@
 //      变体，服务端小写回显整码原样漏出；分隔符弹性仍只对多段/够长码启用防过度匹配。
 //   A4-M2 深度闸只截容器、绝不原样放行：超深字符串叶子原先绕过脱敏泄漏整码。
 //   A4-M3 上游键写入用 defineProperty：__proto__ 赋值原先改写返回对象原型并静默丢字段。
+//   CF-M1 短码（alnum<8）所有匹配轮加字母数字边界守卫：分隔符弹性原先零分隔也匹配，
+//      "a.b" 血洗 abracadabra、"KR-1" 吃掉 "KR-1000" 前缀——过宽误伤即数据损坏。
+//      长码（alnum>=8）保持无边界优先防泄漏；短码精确字面量仍由带边界的 gi 轮覆盖。
+//   CF-M3..M7 文案里嵌入的 sk- key / Bearer 令牌 / 三段 JWT / 手机号变体（裸号、空格、
+//      短横、+86/86 前缀）即使不是兑换码也必须脱敏；令牌/手机号形状的码 maskCode 全遮，
+//      绝不保留首尾（sk-a***aaaa / 13***78 都是泄漏）。边界守卫防订单号/时间戳误伤。
 
 const STAR = "*"
 const FULL_MASK = STAR.repeat(6)
+
+// 令牌/手机号形状：这些值的首尾都是敏感材料，maskCode 一律全遮。
+const TOKEN_SHAPE = /^(?:sk-[A-Za-z0-9_-]{16,}|Bearer\s+\S+|eyJ[A-Za-z0-9_-]{8,}\.)/i
+const PHONE_SHAPE = /^(?:\+?86[\s-]?)?1[3-9]\d(?:[\s-]?\d{4}){2}$/
 
 // 只认字符串；null/undefined/对象一律当空，绝不用 String({}) 拼出 [object Object]。
 export function maskCode(value) {
   const s = typeof value === "string" ? value : ""
   if (!s) return ""
+  if (TOKEN_SHAPE.test(s) || PHONE_SHAPE.test(s)) return FULL_MASK
   const n = s.length
   if (n <= 8) return FULL_MASK
   if (n <= 16) return `${s.slice(0, 2)}${STAR.repeat(3)}${s.slice(-2)}`
@@ -40,20 +51,38 @@ function variantsOf(code) {
   return out
 }
 
+// 文案里嵌入的其它凭据形状（不是兑换码也要遮）：sk- key / Bearer 令牌 / 三段 JWT /
+// 中国大陆手机号变体。前后字母数字边界守卫：订单号 ORD138…、13 位毫秒时间戳、
+// 12 位长数字、xsk-… 一律不误伤。
+const SECRET_PATTERNS = [
+  /(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{16,}/g,
+  /(?<![A-Za-z0-9])Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi,
+  /(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g,
+  /(?<![A-Za-z0-9])(?:\+?86[\s-]?)?1[3-9]\d(?:[\s-]?\d{4}){2}(?![A-Za-z0-9])/g,
+]
+
 // 文案里出现完整兑换码就地换 mask：先字面量替换（覆盖含正则元字符的码），
 // 再补一轮大小写不敏感 + 分隔符弹性（服务端把码转大小写/换分隔符回显的情况）。
+// CF-M1：短码（alnum<8）所有轮次加字母数字边界守卫，防 "a.b" 血洗 abracadabra、
+// "KR-1" 吃掉 "KR-1000"；长码保持原无边界行为（防泄漏优先）。
+// CF-M3..M5：最后统一过凭据形状轮——即使 code 为空/无关，sk-/Bearer/JWT/手机号也不漏。
 export function scrubCode(value, code) {
   if (typeof value !== "string" || !value) return value
-  if (typeof code !== "string" || !code) return value
-  const mask = maskCode(code)
-  let out = value.split(code).join(mask)
-  for (const pattern of variantsOf(code)) {
-    try {
-      out = out.replace(new RegExp(pattern, "gi"), () => mask)
-    } catch {
-      // 正则构造失败（极端码）：字面量那一轮已经处理过
+  let out = value
+  if (typeof code === "string" && code) {
+    const mask = maskCode(code)
+    const short = code.replace(/[^A-Za-z0-9]/g, "").length < 8
+    const wrap = (p) => (short ? `(?<![A-Za-z0-9])(?:${p})(?![A-Za-z0-9])` : p)
+    if (!short) out = out.split(code).join(mask)
+    for (const pattern of variantsOf(code)) {
+      try {
+        out = out.replace(new RegExp(wrap(pattern), "gi"), () => mask)
+      } catch {
+        // 正则构造失败（极端码）：字面量那一轮已经处理过
+      }
     }
   }
+  for (const re of SECRET_PATTERNS) out = out.replace(re, () => FULL_MASK)
   return out
 }
 

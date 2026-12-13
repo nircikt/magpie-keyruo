@@ -8,6 +8,10 @@ import { storedSession, generationOf } from "./panel-store.mjs"
 import { abortError, raceAbort } from "./abort.mjs"
 
 const sha256 = (v) => createHash("sha256").update(String(v ?? "")).digest("hex")
+// CF-D1..D3：accountId 只认非空字符串（与 tokenOf 同哲学）。敌意对象 {toString:null}
+// 裸 String() 会 TypeError：在 acctHash 处直接炸掉 resolve，在宿主扫描处连坐跳过
+// 同文件所有正常账号的会话采纳。非字符串一律回退 primary，绝不 String(42) 串号。
+const accountIdOf = (auth) => (typeof auth?.accountId === "string" && auth.accountId ? auth.accountId : "")
 // A4：与 panel-store 读取层同口径剥 BOM（Windows 记事本/外部工具重写会加）。
 // 否则 BOM 宿主文件挡住已轮换会话采纳、BOM 快照让过期 JWT 账号丢分组 key。
 const readJson = (file) => JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/, ""))
@@ -44,7 +48,7 @@ export function createKeyDirectory({ fetchImpl, timeoutMs, storeDir, log = () =>
         const hostFile = join(storeDir, "plugin-auth.json")
         const host = readJson(hostFile)
         const entries = Object.keys(host).filter(k => k === "keyruo" || k.startsWith("keyruo#"))
-        activeAccounts = new Set(entries.map(k => sha256(host[k]?.accountId || tokenOf(host[k]) || "")))
+        activeAccounts = new Set(entries.map(k => sha256(accountIdOf(host[k]) || tokenOf(host[k]) || "")))
         const account = entries.find(k => tokenOf(host[k]) === primary && generationOf(host[k]) === generationOf(auth))
         if (account) credential = storedSession(hostFile, account, generationOf(auth), credential)
       } catch { /* retain original session; never independently consume a refresh token */ }
@@ -60,7 +64,7 @@ export function createKeyDirectory({ fetchImpl, timeoutMs, storeDir, log = () =>
     // Zero upstream packets when the caller already cancelled before the fetch starts.
     if (signal?.aborted) throw abortError()
     // Stable per-account filename; generation checked inside, never in the name.
-    const acctHash = sha256(auth?.accountId || primary || "")
+    const acctHash = sha256(accountIdOf(auth) || primary || "")
     latestByAccount.set(acctHash, identity)
     const file = storeDir ? join(storeDir, `${ACCT_PREFIX}${acctHash}.json`) : ""
     let saved

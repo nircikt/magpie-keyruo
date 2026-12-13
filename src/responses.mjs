@@ -46,7 +46,8 @@ function contentParts(content, role) {
       if (text) out.push({ type: textType, text })
     } else if (part.type === "image_url" || part.type === "input_image") {
       const url = typeof part.image_url === "string" ? part.image_url : part.image_url?.url
-      if (url) out.push({ type: "input_image", image_url: url })
+      // 畸形输入：image_url 必须是真实字符串，对象/空值不得当图片转发上游。
+      if (typeof url === "string" && url) out.push({ type: "input_image", image_url: url })
     }
   }
   return out
@@ -60,27 +61,32 @@ function toInput(messages) {
     if (role === "system" || role === "developer") continue          // 归入 instructions
     if (role === "tool" || role === "function") {
       const callId = String(message.tool_call_id ?? message.name ?? "")
+      // 畸形输入：没有 call_id 的工具结果无法与调用配对，转发必被上游拒；跳过坏槽。
+      if (!callId) continue
       input.push({ type: "function_call_output", call_id: callId, output: textOf(message.content) })
       continue
     }
     if (role === "assistant") {
+      // 同一 assistant 轮次：正文在前、工具调用在后（原实现把 calls 排在正文前，颠倒了语序）。
+      const parts = contentParts(message.content, "assistant")
+      if (parts.length) input.push({ role: "assistant", content: parts })
       const calls = Array.isArray(message.tool_calls) ? message.tool_calls : []
       for (const call of calls) {
         if (!call || typeof call !== "object") continue
         const fn = call.function ?? {}
+        const name = String(fn.name ?? "")
+        if (!name) continue                                        // 无名调用是坏槽，跳过
         input.push({
           type: "function_call",
           call_id: String(call.id ?? ""),
-          name: String(fn.name ?? ""),
+          name,
           arguments: typeof fn.arguments === "string" ? fn.arguments : JSON.stringify(fn.arguments ?? {}),
         })
       }
-      const parts = contentParts(message.content, "assistant")
-      if (parts.length) input.push({ role: "assistant", content: parts })
       continue
     }
-    const parts = contentParts(message.content, role === "assistant" ? "assistant" : "user")
-    if (parts.length) input.push({ role: role === "assistant" ? "assistant" : "user", content: parts })
+    const parts = contentParts(message.content, "user")
+    if (parts.length) input.push({ role: "user", content: parts })
   }
   return input
 }
@@ -93,7 +99,8 @@ function toTools(tools) {
     if (!fn || typeof fn.name !== "string" || !fn.name) continue
     const entry = { type: "function", name: fn.name }
     if (typeof fn.description === "string" && fn.description) entry.description = fn.description
-    entry.parameters = fn.parameters && typeof fn.parameters === "object" ? fn.parameters : { type: "object", properties: {} }
+    // 畸形输入：parameters 必须是非数组对象，数组/标量不得当 schema 转发。
+    entry.parameters = fn.parameters && typeof fn.parameters === "object" && !Array.isArray(fn.parameters) ? fn.parameters : { type: "object", properties: {} }
     if (fn.strict === true) entry.strict = true
     out.push(entry)
   }
@@ -103,28 +110,35 @@ function toTools(tools) {
 function toToolChoice(choice) {
   if (choice == null) return undefined
   if (typeof choice === "string") return choice
-  if (typeof choice === "object" && typeof choice.function?.name === "string") return { type: "function", name: choice.function.name }
-  if (typeof choice === "object" && typeof choice.name === "string") return { type: "function", name: choice.name }
+  if (typeof choice === "object" && !Array.isArray(choice) && typeof choice.function?.name === "string") return { type: "function", name: choice.function.name }
+  if (typeof choice === "object" && !Array.isArray(choice) && typeof choice.name === "string") return { type: "function", name: choice.name }
   return undefined
 }
 
 function toTextFormat(responseFormat) {
-  if (!responseFormat || typeof responseFormat !== "object") return undefined
+  if (!responseFormat || typeof responseFormat !== "object" || Array.isArray(responseFormat)) return undefined
   if (responseFormat.type === "json_object") return { format: { type: "json_object" } }
   const schema = responseFormat.json_schema
-  if (responseFormat.type === "json_schema" && schema && typeof schema === "object")
-    return { format: { type: "json_schema", name: String(schema.name ?? "output"), schema: schema.schema ?? {}, ...(schema.strict === true ? { strict: true } : {}) } }
+  if (responseFormat.type === "json_schema" && schema && typeof schema === "object" && !Array.isArray(schema)) {
+    const name = typeof schema.name === "string" && schema.name ? schema.name : "output"
+    const body = schema.schema && typeof schema.schema === "object" && !Array.isArray(schema.schema) ? schema.schema : {}
+    return { format: { type: "json_schema", name, schema: body, ...(schema.strict === true ? { strict: true } : {}) } }
+  }
   return undefined
 }
 
+// 畸形输入：只认有限 number 或非空数字串；bool/数组/对象/空白一律不编造数值。
 const positiveInt = (value) => {
-  const n = Number(value)
+  let n
+  if (typeof value === "number") n = value
+  else if (typeof value === "string" && value.trim() !== "") n = Number(value)
+  else return undefined
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : undefined
 }
 
 // chat/completions 请求体 -> responses 请求体。始终流式：上游非流式请求一律被拒。
 export function chatToResponses(body) {
-  if (!body || typeof body !== "object") return null
+  if (!body || typeof body !== "object" || Array.isArray(body)) return null
   const instructions = (Array.isArray(body.messages) ? body.messages : [])
     .filter((m) => m && (m.role === "system" || m.role === "developer"))
     .map((m) => textOf(m.content))
@@ -139,8 +153,9 @@ export function chatToResponses(body) {
   if (instructions) out.instructions = instructions
   const maxOut = positiveInt(body.max_completion_tokens) ?? positiveInt(body.max_tokens)
   if (maxOut) out.max_output_tokens = maxOut
-  if (typeof body.temperature === "number") out.temperature = body.temperature
-  if (typeof body.top_p === "number") out.top_p = body.top_p
+  // NaN/Infinity 经 JSON.stringify 会变 null 毒化上游请求，必须有限才转发。
+  if (typeof body.temperature === "number" && Number.isFinite(body.temperature)) out.temperature = body.temperature
+  if (typeof body.top_p === "number" && Number.isFinite(body.top_p)) out.top_p = body.top_p
   const tools = toTools(body.tools)
   if (tools.length) {
     out.tools = tools
@@ -150,25 +165,37 @@ export function chatToResponses(body) {
   }
   const text = toTextFormat(body.response_format)
   if (text) out.text = text
-  if (body.reasoning_effort) out.reasoning = { effort: String(body.reasoning_effort) }
+  // 畸形输入：reasoning_effort 只认非空字符串，对象/数字不得 String 成 "[object Object]"。
+  if (typeof body.reasoning_effort === "string" && body.reasoning_effort) out.reasoning = { effort: body.reasoning_effort }
   // 上游拒绝「破坏缓存的客户端」：缓存键必须稳定，宿主给了 user 就沿用，否则用本进程固定键。
   out.prompt_cache_key = typeof body.user === "string" && body.user ? body.user : RESPONSES_CACHE_KEY
   return out
 }
 
+// 用量计数：只认有限非负 number 或非空数字串；null/bool/数组/对象/空白/负数一律视为缺失，
+// 绝不把缺失或垃圾编造成 0（0 是「已用尽/空回答」的语义值，伪造会毒化路由与空回答闸）。
+const pickCount = (v) => {
+  let n
+  if (typeof v === "number") n = v
+  else if (typeof v === "string" && v.trim() !== "") n = Number(v)
+  else return undefined
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : undefined
+}
+
 export function responsesUsage(usage) {
-  if (!usage || typeof usage !== "object") return undefined
-  const prompt = Number(usage.input_tokens ?? usage.prompt_tokens ?? 0)
-  const completion = Number(usage.output_tokens ?? usage.completion_tokens ?? 0)
-  const cached = Number(usage.input_tokens_details?.cached_tokens ?? usage.prompt_tokens_details?.cached_tokens ?? 0)
-  const reasoning = Number(usage.output_tokens_details?.reasoning_tokens ?? 0)
-  if (!Number.isFinite(prompt) && !Number.isFinite(completion)) return undefined
+  if (!usage || typeof usage !== "object" || Array.isArray(usage)) return undefined
+  const prompt = pickCount(usage.input_tokens) ?? pickCount(usage.prompt_tokens)
+  const completion = pickCount(usage.output_tokens) ?? pickCount(usage.completion_tokens)
+  // 两侧都必须是真实上报值才产出 usage；任一侧缺失/垃圾宁可不报，也不拼 0 假数。
+  if (prompt === undefined || completion === undefined) return undefined
+  const cached = pickCount(usage.input_tokens_details?.cached_tokens) ?? pickCount(usage.prompt_tokens_details?.cached_tokens)
+  const reasoning = pickCount(usage.output_tokens_details?.reasoning_tokens)
   return {
-    prompt_tokens: Number.isFinite(prompt) ? prompt : 0,
-    completion_tokens: Number.isFinite(completion) ? completion : 0,
-    total_tokens: Number.isFinite(prompt + completion) ? prompt + completion : 0,
-    ...(Number.isFinite(cached) && cached > 0 ? { prompt_tokens_details: { cached_tokens: cached } } : {}),
-    ...(Number.isFinite(reasoning) && reasoning > 0 ? { completion_tokens_details: { reasoning_tokens: reasoning } } : {}),
+    prompt_tokens: prompt,
+    completion_tokens: completion,
+    total_tokens: prompt + completion,
+    ...(cached !== undefined && cached > 0 ? { prompt_tokens_details: { cached_tokens: cached } } : {}),
+    ...(reasoning !== undefined && reasoning > 0 ? { completion_tokens_details: { reasoning_tokens: reasoning } } : {}),
   }
 }
 
@@ -176,111 +203,266 @@ const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0)
 
 // 一条 responses 事件 -> 若干 chat.completion.chunk 数据串（不含 "data: " 前缀）。
 export function createTranslator({ id = `chatcmpl-${Date.now().toString(36)}`, model = "", created = Math.floor(Date.now() / 1000) } = {}) {
-  const chunk = (delta, finishReason = null, usage) => {
-    const payload = {
-      id, object: "chat.completion.chunk", created, model,
-      choices: [{ index: 0, delta, finish_reason: finishReason }],
-    }
-    if (usage) payload.usage = usage
-    return JSON.stringify(payload)
-  }
   const state = {
     id, model, created,
     started: false,
     text: "",
     emittedText: false,
     reasoning: "",
-    toolIndex: new Map(),      // responses item id -> chat tool_calls index
+    toolIndex: new Map(),      // responses item id / call_id -> chat tool_calls index
     toolCalls: [],             // {id, name, arguments}
     nextTool: 0,
     usage: undefined,
     finishReason: null,
     error: null,
     done: false,
+    finished: false,
+    emittedKeys: new Set(),    // 已产出正文/思考的 (output_index,content_index) 键：done/落盘兜底按键去重
+    pendingArgs: new Map(),    // item_id -> 先于 added 到达的 arguments 片段
+  }
+  // 帧头必须用 state（response.created 会写入上游真实 id/model/created_at），
+  // 不能用闭包初值，否则流式帧永远带本地伪造 id 与空 model。
+  const chunk = (delta, finishReason = null, usage) => {
+    const payload = {
+      id: state.id, object: "chat.completion.chunk", created: state.created, model: state.model,
+      choices: [{ index: 0, delta, finish_reason: finishReason }],
+    }
+    if (usage) payload.usage = usage
+    return JSON.stringify(payload)
   }
   const ensureStart = (out) => {
     if (state.started) return
     state.started = true
     out.push(chunk({ role: "assistant", content: "" }))
   }
+  const indexOfNum = (v) => { const n = Number(v); return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0 }
+  const keyOf = (raw, prefix) => `${prefix}:${indexOfNum(raw?.output_index)}:${indexOfNum(raw?.content_index)}`
+  const emitText = (out, key, text) => {
+    if (!text) return
+    ensureStart(out)
+    state.text += text
+    state.emittedText = true
+    state.emittedKeys.add(key)
+    out.push(chunk({ content: text }))
+  }
+  const emitReasoning = (out, key, text) => {
+    if (!text) return
+    ensureStart(out)
+    state.reasoning += text
+    state.emittedKeys.add(key)
+    out.push(chunk({ reasoning_content: text }))
+  }
+  const errorOf = (err, fallback = "上游返回错误") => {
+    const code = typeof err?.code === "string" || typeof err?.code === "number" ? String(err.code) : "upstream"
+    const message = typeof err?.message === "string" && err.message ? err.message : fallback
+    const out = { code, message }
+    const status = Number(err?.status)
+    if (Number.isFinite(status) && status >= 400 && status <= 599) out.status = status
+    return out
+  }
+  // 工具槽登记：按 item.id / call_id 双别名去重，重复 added 不再分配新 index、不再重复下发。
+  const registerTool = (out, item) => {
+    const itemId = item?.id != null ? String(item.id) : ""
+    const callId = item?.call_id != null ? String(item.call_id) : ""
+    let existing
+    if (itemId && state.toolIndex.has(itemId)) existing = state.toolIndex.get(itemId)
+    else if (callId && state.toolIndex.has(callId)) existing = state.toolIndex.get(callId)
+    if (existing !== undefined) return existing
+    const index = state.nextTool++
+    const name = String(item?.name ?? "")
+    const id = callId || itemId || `call_${index}`
+    state.toolCalls.push({ id, name, arguments: "" })
+    if (itemId) state.toolIndex.set(itemId, index)
+    if (callId) state.toolIndex.set(callId, index)
+    ensureStart(out)
+    out.push(chunk({ tool_calls: [{ index, id, type: "function", function: { name, arguments: "" } }] }))
+    const pendingKey = itemId || callId
+    const pending = pendingKey ? state.pendingArgs.get(pendingKey) : undefined
+    if (pending) {
+      state.pendingArgs.delete(pendingKey)
+      state.toolCalls[index].arguments = pending
+      out.push(chunk({ tool_calls: [{ index, function: { arguments: pending } }] }))
+    }
+    return index
+  }
+  const toolIndexOf = (raw) => {
+    const itemId = raw?.item_id != null ? String(raw.item_id) : ""
+    const callId = raw?.call_id != null ? String(raw.call_id) : ""
+    if (itemId && state.toolIndex.has(itemId)) return state.toolIndex.get(itemId)
+    if (callId && state.toolIndex.has(callId)) return state.toolIndex.get(callId)
+    return undefined
+  }
+  // arguments 收口：done/落盘是权威值。空则补全；是已收前缀则补发后缀；分歧则以权威值为准
+  // （聚合用），流式已发出的前缀无法撤回，不再重复下发造成客户端拼接翻倍。
+  const finalizeArgs = (out, index, args) => {
+    if (index === undefined || !args) return
+    const cur = state.toolCalls[index].arguments
+    if (cur === args) return
+    if (!cur) {
+      state.toolCalls[index].arguments = args
+      out.push(chunk({ tool_calls: [{ index, function: { arguments: args } }] }))
+      return
+    }
+    if (args.startsWith(cur)) {
+      const suffix = args.slice(cur.length)
+      state.toolCalls[index].arguments = args
+      if (suffix) out.push(chunk({ tool_calls: [{ index, function: { arguments: suffix } }] }))
+      return
+    }
+    state.toolCalls[index].arguments = args
+  }
+  // completed/incomplete 携带的权威 output：补发任何被漏掉/未走 delta 的 item，杜绝静默截断。
+  const walkOutput = (out, output) => {
+    if (!Array.isArray(output)) return
+    output.forEach((item, oi) => {
+      if (!item || typeof item !== "object") return
+      if (item.type === "function_call") {
+        const index = registerTool(out, item)
+        finalizeArgs(out, index, typeof item.arguments === "string" ? item.arguments : "")
+      } else if (item.type === "message") {
+        const content = Array.isArray(item.content) ? item.content : []
+        content.forEach((part, ci) => {
+          const key = `t:${oi}:${ci}`
+          if (state.emittedKeys.has(key)) return
+          if (part?.type === "output_text") emitText(out, key, String(part.text ?? ""))
+          else if (part?.type === "refusal") emitText(out, key, String(part.refusal ?? part.text ?? ""))
+        })
+      } else if (item.type === "reasoning") {
+        const summary = Array.isArray(item.summary) ? item.summary : []
+        summary.forEach((part, ci) => {
+          const key = `r:${oi}:${ci}`
+          if (!state.emittedKeys.has(key)) emitReasoning(out, key, String(part?.text ?? ""))
+        })
+      }
+    })
+  }
   const event = (raw) => {
     const out = []
     if (!raw || typeof raw !== "object" || state.done) return out
     const type = String(raw.type ?? "")
-    if (type === "error" || raw.error && (type === "response.failed" || type === "response.error")) {
-      const err = raw.error ?? raw.response?.error ?? {}
-      state.error = { code: String(err.code ?? "upstream"), message: String(err.message ?? "上游返回错误") }
+    if (type === "error" || (raw.error && (type === "response.failed" || type === "response.error"))) {
+      state.error = errorOf(raw.error ?? raw.response?.error ?? {})
       state.done = true
       return out
     }
-    if (type === "response.failed" || type === "response.incomplete" && raw.response?.status === "failed") {
-      const err = raw.response?.error ?? {}
-      state.error = { code: String(err.code ?? "upstream"), message: String(err.message ?? "上游返回失败") }
+    if (type === "response.failed" || (type === "response.incomplete" && raw.response?.status === "failed")) {
+      state.error = errorOf(raw.response?.error ?? {}, "上游返回失败")
       state.done = true
       return out
     }
     if (type === "response.created") {
       state.id = String(raw.response?.id ?? state.id)
       state.model = String(raw.response?.model ?? state.model)
+      const ca = Number(raw.response?.created_at)
+      if (Number.isFinite(ca) && ca > 0) state.created = Math.floor(ca)
       ensureStart(out)
       return out
     }
-    if (type === "response.output_text.delta") {
+    if (type === "response.output_text.delta" || type === "response.refusal.delta") {
       const delta = String(raw.delta ?? "")
       if (!delta) return out
-      ensureStart(out)
-      state.text += delta
-      state.emittedText = true
-      out.push(chunk({ content: delta }))
+      emitText(out, keyOf(raw, "t"), delta)
       return out
     }
     if (type === "response.output_text.done") {
-      if (state.emittedText) return out
-      const text = String(raw.text ?? "")
-      if (!text) return out
-      ensureStart(out)
-      state.text += text
-      state.emittedText = true
-      out.push(chunk({ content: text }))
+      const key = keyOf(raw, "t")
+      if (state.emittedKeys.has(key)) return out
+      emitText(out, key, String(raw.text ?? ""))
+      return out
+    }
+    if (type === "response.refusal.done") {
+      const key = keyOf(raw, "t")
+      if (state.emittedKeys.has(key)) return out
+      emitText(out, key, String(raw.refusal ?? ""))
       return out
     }
     if (type === "response.reasoning_summary_text.delta" || type === "response.reasoning_text.delta") {
       const delta = String(raw.delta ?? "")
       if (!delta) return out
-      ensureStart(out)
-      state.reasoning += delta
-      out.push(chunk({ reasoning_content: delta }))
+      emitReasoning(out, keyOf(raw, "r"), delta)
+      return out
+    }
+    if (type === "response.reasoning_summary_text.done" || type === "response.reasoning_text.done") {
+      const key = keyOf(raw, "r")
+      if (state.emittedKeys.has(key)) return out
+      emitReasoning(out, key, String(raw.text ?? ""))
+      return out
+    }
+    if (type === "response.content_part.done") {
+      const part = raw.part ?? {}
+      if (part.type === "output_text") {
+        const key = keyOf(raw, "t")
+        if (!state.emittedKeys.has(key)) emitText(out, key, String(part.text ?? ""))
+      } else if (part.type === "refusal") {
+        const key = keyOf(raw, "t")
+        if (!state.emittedKeys.has(key)) emitText(out, key, String(part.refusal ?? part.text ?? ""))
+      } else if (part.type === "summary_text" || part.type === "reasoning_text") {
+        const key = keyOf(raw, "r")
+        if (!state.emittedKeys.has(key)) emitReasoning(out, key, String(part.text ?? ""))
+      }
+      return out
+    }
+    if (type === "response.reasoning_summary_part.done") {
+      const key = keyOf(raw, "r")
+      if (!state.emittedKeys.has(key)) emitReasoning(out, key, String(raw.part?.text ?? ""))
       return out
     }
     if (type === "response.output_item.added") {
       const item = raw.item ?? {}
-      if (item.type !== "function_call") return out
-      ensureStart(out)
-      const index = state.nextTool++
-      state.toolIndex.set(String(item.id ?? item.call_id ?? index), index)
-      state.toolCalls.push({ id: String(item.call_id ?? item.id ?? `call_${index}`), name: String(item.name ?? ""), arguments: "" })
-      out.push(chunk({ tool_calls: [{ index, id: String(item.call_id ?? item.id ?? ""), type: "function", function: { name: String(item.name ?? ""), arguments: "" } }] }))
+      if (item.type === "function_call") registerTool(out, item)
+      return out
+    }
+    if (type === "response.output_item.done") {
+      const item = raw.item ?? {}
+      if (item.type === "function_call") {
+        const index = registerTool(out, item)
+        finalizeArgs(out, index, typeof item.arguments === "string" ? item.arguments : "")
+      } else if (item.type === "message") {
+        const oi = indexOfNum(raw.output_index)
+        const content = Array.isArray(item.content) ? item.content : []
+        content.forEach((part, ci) => {
+          const key = `t:${oi}:${ci}`
+          if (state.emittedKeys.has(key)) return
+          if (part?.type === "output_text") emitText(out, key, String(part.text ?? ""))
+          else if (part?.type === "refusal") emitText(out, key, String(part.refusal ?? part.text ?? ""))
+        })
+      } else if (item.type === "reasoning") {
+        const oi = indexOfNum(raw.output_index)
+        const summary = Array.isArray(item.summary) ? item.summary : []
+        summary.forEach((part, ci) => {
+          const key = `r:${oi}:${ci}`
+          if (!state.emittedKeys.has(key)) emitReasoning(out, key, String(part?.text ?? ""))
+        })
+      }
       return out
     }
     if (type === "response.function_call_arguments.delta") {
-      const index = state.toolIndex.get(String(raw.item_id ?? ""))
-      if (index === undefined) return out
       const delta = String(raw.delta ?? "")
       if (!delta) return out
+      const index = toolIndexOf(raw)
+      if (index === undefined) {
+        // added 尚未到达：先缓冲，登记时补发，绝不静默丢参数。
+        const k = String(raw.item_id ?? raw.call_id ?? "")
+        if (k) state.pendingArgs.set(k, (state.pendingArgs.get(k) ?? "") + delta)
+        return out
+      }
       state.toolCalls[index].arguments += delta
       out.push(chunk({ tool_calls: [{ index, function: { arguments: delta } }] }))
       return out
     }
     if (type === "response.function_call_arguments.done") {
-      const index = state.toolIndex.get(String(raw.item_id ?? ""))
-      if (index === undefined) return out
       const args = String(raw.arguments ?? "")
-      if (!args || state.toolCalls[index].arguments) return out
-      state.toolCalls[index].arguments = args
-      out.push(chunk({ tool_calls: [{ index, function: { arguments: args } }] }))
+      const index = toolIndexOf(raw)
+      if (index === undefined) {
+        const k = String(raw.item_id ?? raw.call_id ?? "")
+        if (k && args) state.pendingArgs.set(k, args)
+        return out
+      }
+      finalizeArgs(out, index, args)
       return out
     }
     if (type === "response.completed" || type === "response.incomplete") {
+      walkOutput(out, raw.response?.output)
       state.usage = responsesUsage(raw.response?.usage) ?? state.usage
       if (raw.response?.status === "incomplete" && !state.toolCalls.length) state.finishReason = "length"
       state.done = true
@@ -289,7 +471,8 @@ export function createTranslator({ id = `chatcmpl-${Date.now().toString(36)}`, m
     return out
   }
   const finish = () => {
-    if (state.finished) return []
+    // 错误后绝不吐假 stop/[DONE]（假成功）；收口由 relay 按 state.error 归一。
+    if (state.finished || state.error) return []
     state.finished = true
     const out = []
     ensureStart(out)
@@ -321,10 +504,16 @@ export function aggregateChatCompletion(translator, { model = "" } = {}) {
   return out
 }
 
-// SSE 文本 -> 事件对象。跨 chunk 的半行留在 carry 里由调用方持有。
+// SSE 文本 -> 事件对象。跨 chunk 的半行与「已到达但尚未被空行终止的 data 行」都留在 carry 里
+// 由调用方持有；EOF 时调用方追加 "\n\n" 冲刷。支持 LF/CRLF/CR-only 行尾与起始 BOM。
 export function parseSseLines(carry, text) {
   const events = []
-  const joined = carry + text
+  let joined = String(carry ?? "") + String(text ?? "")
+  if (joined.startsWith("\uFEFF")) joined = joined.slice(1)
+  // 尾随 \r 可能是跨 chunk 的 CRLF 前半，暂存到 carry，待下一 chunk 再判定，避免误拆行。
+  let trailingCR = false
+  if (joined.endsWith("\r")) { joined = joined.slice(0, -1); trailingCR = true }
+  joined = joined.replace(/\r\n/g, "\n").replace(/\r/g, "\n")
   const parts = joined.split("\n")
   const rest = parts.pop() ?? ""
   let data = []
@@ -332,16 +521,29 @@ export function parseSseLines(carry, text) {
     if (!data.length) return
     const raw = data.join("\n")
     data = []
-    if (!raw || raw === "[DONE]") return
-    try { events.push(JSON.parse(raw)) } catch { /* 半截 JSON 交给后续事件，不猜 */ }
+    const trimmed = raw.trim()
+    if (!trimmed || trimmed === "[DONE]") return
+    try { events.push(JSON.parse(raw)) }
+    catch {
+      // 已终止的数据块不是合法 JSON：JSON 形（{/[ 开头）注入错误哨兵，经 translator 归一，
+      // 不再静默吞掉（否则 completed/正文帧丢失会伪装成成功截断）。非 JSON keepalive 容忍。
+      if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+        events.push({ type: "error", error: { code: "invalid_sse_data", message: "上游 SSE 数据帧不是合法 JSON" } })
+      }
+    }
   }
   for (const line of parts) {
-    const clean = line.endsWith("\r") ? line.slice(0, -1) : line
-    if (clean === "") { flush(); continue }
-    if (clean.startsWith("data:")) data.push(clean.slice(5).trimStart())
-    else if (clean === "data") data.push("")
+    if (line === "") { flush(); continue }
+    if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""))   // SSE 规范只剥一个前导空格
+    else if (line === "data") data.push("")
+    // event:/id:/retry:/注释行忽略
   }
-  return { events, carry: rest }
+  // 未冲刷的 data 行必须重建进 carry，否则完整 data 行与终止空行分属两个 chunk 时整条事件被丢。
+  let carryOut = ""
+  if (data.length) carryOut = data.map((d) => "data: " + d).join("\n") + "\n"
+  carryOut += rest
+  if (trailingCR) carryOut += "\r"
+  return { events, carry: carryOut }
 }
 
-export const __internal = { textOf, contentParts, toInput, toTools, toToolChoice, toTextFormat, num }
+export const __internal = { textOf, contentParts, toInput, toTools, toToolChoice, toTextFormat, num, positiveInt, pickCount }

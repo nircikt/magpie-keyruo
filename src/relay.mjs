@@ -430,177 +430,141 @@ async function streamWithWatchdog(res, signal, idleMs = IDLE_TIMEOUT_MS) {
 // KeyRuo 的 OpenAI 专线只收 /v1/responses（chat/completions 已停用，非流式请求被拒）。
 // 这里把 chat 请求翻成 responses、把 responses 的 SSE 翻回 chat.completion.chunk；
 // 非流式客户端聚合成整包 chat.completion。错误仍走同一套 errorResponse 归一。
+// One reader/decoder owns the complete lifetime, including preflight.
 const MAX_BRIDGE_BYTES = 16 * 1024 * 1024
-
-function bridgeIdleError() {
-  return new ApiError(504, CODES.upstream, "上游 SSE 空闲超时")
+function bridgeIdleError() { return new ApiError(504, CODES.upstream, "上游 SSE 空闲超时") }
+function bridgeEventError(error) {
+  const n = Number(error?.status)
+  return asApiError(n >= 400 && n <= 599 ? n : 502, { error })
 }
-
-// 逐事件读 responses 流；onEvent 可返回要下发的 chat 帧。首个非 created 事件用于判定错误。
-async function pumpResponses(res, { signal, idleMs, onEvent, preflight, isDone }) {
+function bridgeReader(res, signal, idleMs) {
   const reader = res.body?.getReader()
-  if (!reader) return { error: new ApiError(502, CODES.upstream, "上游没有返回可读的流") }
   const decoder = new TextDecoder()
-  let carry = ""
-  let bytes = 0
-  let lastAt = Date.now()
-  let timer
-  const timeout = new Promise((_, reject) => {
-    timer = setInterval(() => {
-      if (Date.now() - lastAt > idleMs) reject(bridgeIdleError())
-    }, Math.max(25, Math.min(1000, Math.floor(idleMs / 4))))
-  })
-  const aborted = signal ? new Promise((_, reject) => {
-    if (signal.aborted) reject(abortError())
-    else signal.addEventListener("abort", () => reject(abortError()), { once: true })
-  }) : null
-  const racers = aborted ? [timeout, aborted] : [timeout]
-  const cancel = (reason) => { try { Promise.resolve(reader.cancel(reason)).catch(() => {}) } catch { /* already gone */ } }
-  try {
-    for (;;) {
-      const { value, done } = await Promise.race([reader.read(), ...racers])
-      if (done) {
-        const tail = parseSseLines(carry, "\n\n")
-        for (const ev of tail.events) await onEvent(ev)
-        try { reader.releaseLock() } catch { /* pending read */ }
-        return { done: true, released: true }
-      }
-      bytes += value?.byteLength ?? 0
-      if (bytes > MAX_BRIDGE_BYTES) { cancel(bridgeIdleError()); return { error: new ApiError(502, CODES.upstream, "上游响应超过 16MiB") } }
-      lastAt = Date.now()
-      const { events, carry: rest } = parseSseLines(carry, decoder.decode(value, { stream: true }))
-      carry = rest
-      let stop = false
-      for (const ev of events) {
-        const verdict = await onEvent(ev)
-        if (preflight && verdict === "stop") stop = true
-        // 上游发出 response.completed 后连接可能仍保持打开：等到 EOF 只会撞 idle 超时。
-        if (isDone?.()) stop = true
-      }
-      // 同一 chunk 里的 response.completed 必须一起吃掉：提前返回会把它永久丢掉，
-      // 下游只能等到 idle 超时，流尾既没有 finish_reason 也没有 [DONE]。
-      if (stop) {
-        try { reader.releaseLock() } catch { /* pending read */ }
-        return { done: true, released: true }
-      }
-    }
-  } catch (error) {
-    cancel(error)
-    if (isAbortError(error) || signal?.aborted) return { cancelled: true }
-    if (error instanceof ApiError) return { error }
-    return { error: transportClassOf(error) === "timeout" ? bridgeIdleError() : new ApiError(502, CODES.upstream, "上游流中断") }
-  } finally {
-    clearInterval(timer)
+  let carry = "", bytes = 0, closed = false, timer, rejectAbort
+  let lastDataAt = Date.now()
+  const aborted = new Promise((_, reject) => { rejectAbort = reject })
+  // Attach a sink immediately: abort may occur between reads.
+  aborted.catch(() => {})
+  const onAbort = () => { rejectAbort(abortError()); close(abortError()) }
+  function close(reason) {
+    if (closed) return
+    closed = true
+    clearTimeout(timer)
+    signal?.removeEventListener("abort", onAbort)
+    try { Promise.resolve(reader?.cancel(reason)).catch(() => {}) } catch { /* settled */ }
+  }
+  signal?.addEventListener("abort", onAbort, { once: true })
+  if (signal?.aborted) onAbort()
+  return {
+    close,
+    async next() {
+      if (closed) throw abortError()
+      if (signal?.aborted) throw abortError()
+      if (!reader) throw new ApiError(502, CODES.upstream, "上游没有返回可读的流")
+      const remaining = idleMs - (Date.now() - lastDataAt)
+      if (remaining <= 0) { const error = bridgeIdleError(); close(error); throw error }
+      const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(bridgeIdleError()), remaining) })
+      try {
+        const { value, done } = await Promise.race([reader.read(), timeout, aborted])
+        if (done) {
+          const parsed = parseSseLines(carry, decoder.decode() + "\n\n")
+          carry = ""
+          return { events: parsed.events, eof: true }
+        }
+        bytes += value.byteLength
+        if (bytes > MAX_BRIDGE_BYTES) throw new ApiError(502, CODES.upstream, "上游响应超过 16MiB")
+        const parsed = parseSseLines(carry, decoder.decode(value, { stream: true }))
+ carry = parsed.carry
+        if (parsed.events.length) lastDataAt = Date.now()
+        return { events: parsed.events, eof: false }
+      } catch (error) { close(error); throw error }
+      finally { clearTimeout(timer) }
+    },
   }
 }
-
+function bridgeFailure(error, signal, translator) {
+  if (signal?.aborted || isAbortError(error)) return errorResponse(499, CODES.requestCancelled, "请求已取消")
+  const upstream = translator?.state?.error
+  if (upstream) {
+    const { code, message, status } = upstream
+    if (status === 429) {
+      const headers = { "x-magpie-error": "1", "x-magpie-error-code": String(code) }
+      const after = retryAfterSeconds(error?.retryAfter ?? error?.headers?.get?.("retry-after"))
+      headers["retry-after"] = String(after)
+      return errorResponse(429, CODES.rateLimited, `上游错误：${message}`, headers)
+    }
+    // 精确认证码/裸 401 才升成账号级：模型级文案绝不误标账号失效（A5）。
+    if (status === 401 || isAuthCode(code, message))
+      return errorResponse(401, CODES.sessionExpired, `上游错误：${message}`)
+    return errorResponse(502, CODES.upstream, `上游错误：${message}`, { "x-magpie-error": "1", "x-magpie-error-code": String(code) })
+  }
+  return errorResponseOf(error instanceof ApiError ? error : new ApiError(502, CODES.upstream, "上游流中断"))
+}
+const missingBridgeEnd = () => new ApiError(502, CODES.upstream, "上游流提前结束，缺少完成事件")
 async function responsesToChatStream(res, { signal, idleMs, model }) {
   const translator = createTranslator({ model })
+  const source = bridgeReader(res, signal, idleMs)
   const encoder = new TextEncoder()
-  const frames = []
-  const take = (ev) => { for (const frame of translator.event(ev)) frames.push(frame) }
-  const first = await pumpResponses(res, {
-    signal, idleMs, preflight: true,
-    onEvent: (ev) => {
-      take(ev)
-      if (translator.state.error) return "stop"
-      // 只有真正的内容帧（正文/工具调用）才结束预检：错误常在 created 之后才到。
-      return translator.state.emittedText || translator.state.toolCalls.length ? "stop" : undefined
-    },
-  })
-  if (first.cancelled) return errorResponse(499, CODES.requestCancelled, "请求已取消")
-  if (first.error) return errorResponseOf(first.error)
-  if (translator.state.error) {
-    const { code, message } = translator.state.error
-    return errorResponse(502, CODES.upstream, `上游错误：${message}`, { "x-magpie-error": "1", "x-magpie-error-code": String(code) })
+  const pending = []
+  let eof = false
+  function translate(batch) {
+    for (const event of batch.events) {
+      pending.push(...translator.event(event))
+      if (translator.state.error) throw bridgeEventError(translator.state.error)
+      if (translator.state.done) break
+    }
+    eof = batch.eof
+    if (eof && !translator.state.done) throw missingBridgeEnd()
   }
+  try {
+    while (!translator.state.done && !translator.state.emittedText && !translator.state.toolCalls.length) {
+      translate(await source.next())
+    }
+  } catch (error) { source.close(error); return bridgeFailure(error, signal, translator) }
   let settled = false
-  let controllerRef
-  let reader = null
   const stream = new ReadableStream({
-    start(controller) {
-      controllerRef = controller
-      for (const frame of frames) controller.enqueue(encoder.encode(`data: ${frame}\n\n`))
-      frames.length = 0
-      if (translator.state.done) {
-        for (const frame of translator.finish()) controller.enqueue(encoder.encode(`data: ${frame}\n\n`))
-        settled = true
-        controller.close()
-        return
-      }
-      // 继续读剩余事件（同一个 reader 由 pump 内部持有，这里换独立读取）
-      reader = res.body.getReader()
-      let carry = ""
-      let lastAt = Date.now()
-      let bytes = 0
-      const fail = (err) => {
+    async pull(controller) {
+      if (settled) return
+      try {
+        while (!pending.length && !translator.state.done) translate(await source.next())
+        for (const frame of pending.splice(0)) controller.enqueue(encoder.encode(`data: ${frame}\n\n`))
+        if (translator.state.done) {
+          for (const frame of translator.finish()) controller.enqueue(encoder.encode(`data: ${frame}\n\n`))
+          settled = true
+          source.close()
+          controller.close()
+        }
+      } catch (error) {
         if (settled) return
         settled = true
-        clearInterval(watchdog)
-        try { controller.enqueue(encoder.encode("\n\n")) } catch { /* closed */ }
-        try { controller.enqueue(sseErrorChunk(err)) } catch { /* closed */ }
-        try { controller.close() } catch { /* closed */ }
-        try { Promise.resolve(reader.cancel(err)).catch(() => {}) } catch { /* gone */ }
+        source.close(error)
+        if (signal?.aborted || isAbortError(error)) controller.error(abortError())
+        else { try { controller.enqueue(sseErrorChunk(error)) } catch { /* closed */ } try { controller.close() } catch { /* closed */ } }
       }
-      const watchdog = setInterval(() => { if (!settled && Date.now() - lastAt > idleMs) fail(bridgeIdleError()) }, Math.max(25, Math.min(1000, Math.floor(idleMs / 4))))
-      const onAbort = () => fail(abortError())
-      signal?.addEventListener("abort", onAbort, { once: true })
-      const finalize = (flushTail) => {
-        settled = true
-        clearInterval(watchdog)
-        signal?.removeEventListener("abort", onAbort)
-        if (flushTail) {
-          const tail = parseSseLines(carry, "\n\n")
-          for (const ev of tail.events) for (const frame of translator.event(ev)) controller.enqueue(encoder.encode(`data: ${frame}\n\n`))
-        }
-        for (const frame of translator.finish()) controller.enqueue(encoder.encode(`data: ${frame}\n\n`))
-        try { controller.close() } catch { /* closed */ }
-      }
-      const run = async () => {
-        for (;;) {
-          const { value, done } = await reader.read()
-          if (settled) return
-          if (done) { finalize(true); return }
-          bytes += value?.byteLength ?? 0
-          lastAt = Date.now()
-          if (bytes > MAX_BRIDGE_BYTES) { fail(new ApiError(502, CODES.upstream, "上游响应超过 16MiB")); return }
-          const { events, carry: rest } = parseSseLines(carry, new TextDecoder().decode(value, { stream: true }))
-          carry = rest
-          for (const ev of events) {
-            for (const frame of translator.event(ev)) controller.enqueue(encoder.encode(`data: ${frame}\n\n`))
-            if (translator.state.error) { fail(new ApiError(502, CODES.upstream, translator.state.error.message)); return }
-          }
-          // 上游发完 response.completed 后连接可能不立刻关：等到 EOF 只会变成 idle 超时错误帧。
-          if (translator.state.done) {
-            finalize(false)
-            try { Promise.resolve(reader.cancel()).catch(() => {}) } catch { /* gone */ }
-            return
-          }
-        }
-      }
-      run().catch((err) => fail(err instanceof ApiError ? err : bridgeIdleError()))
     },
-    cancel(reason) {
-      settled = true
-      try { Promise.resolve(reader?.cancel(reason)).catch(() => {}) } catch { /* gone */ }
-    },
+    cancel(reason) { settled = true; source.close(reason) },
   })
-  const headers = new Headers({ "cache-control": "no-cache", "content-type": "text/event-stream; charset=utf-8" })
-  headers.set("x-magpie-sse", "1")
-  headers.set("access-control-expose-headers", "x-magpie-error, x-magpie-error-code, x-magpie-sse")
-  return new Response(stream, { status: 200, headers })
+  return new Response(stream, { headers: {
+    "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache",
+    "x-magpie-sse": "1", "access-control-expose-headers": "x-magpie-error, x-magpie-error-code, x-magpie-sse",
+  } })
 }
-
 async function responsesToChatCompletion(res, { signal, idleMs, model }) {
   const translator = createTranslator({ model })
-  const out = await pumpResponses(res, { signal, idleMs, isDone: () => translator.state.done, onEvent: (ev) => { translator.event(ev) } })
-  if (out.cancelled) return errorResponse(499, CODES.requestCancelled, "请求已取消")
-  if (out.error) return errorResponseOf(out.error)
-  if (translator.state.error) {
-    const { code, message } = translator.state.error
-    return errorResponse(502, CODES.upstream, `上游错误：${message}`, { "x-magpie-error": "1", "x-magpie-error-code": String(code) })
-  }
-  return Response.json(aggregateChatCompletion(translator, { model }))
+  const source = bridgeReader(res, signal, idleMs)
+  try {
+    while (!translator.state.done) {
+      const batch = await source.next()
+      for (const event of batch.events) {
+        translator.event(event)
+        if (translator.state.error) throw bridgeEventError(translator.state.error)
+        if (translator.state.done) break
+      }
+      if (batch.eof && !translator.state.done) throw missingBridgeEnd()
+    }
+    return Response.json(aggregateChatCompletion(translator, { model }))
+  } catch (error) { return bridgeFailure(error, signal, translator) }
+  finally { source.close() }
 }
 
 export function createRelay({ fetchImpl, getAuth, tokenOf, resolveToken, resolveRoute, resolveModels, getHeaders = () => ({}), ttfbMs = DEFAULT_TTFB_TIMEOUT_MS, idleMs = IDLE_TIMEOUT_MS }) {
@@ -714,7 +678,7 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, resolveToken, resolve
       const converted = parsed ? chatToResponses(parsed) : null
       if (converted) {
         bridged = true
-        wantStream = parsed.stream === true
+        wantStream = parsed.stream === true || parsed.stream === "true" || parsed.stream === 1 || parsed.stream === "1"
         outUrl = new URL(url)
         outUrl.pathname = path.replace(/\/chat\/completions$/, "/responses")
         const headers = stripFraming(new Headers(request.headers))
@@ -792,6 +756,35 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, resolveToken, resolve
           ? await responsesToChatStream(res, { signal: request.signal, idleMs: idleTimeoutMs, model })
           : await responsesToChatCompletion(res, { signal: request.signal, idleMs: idleTimeoutMs, model })
       }
+      // 上游若改回整包 JSON，绝不能让 responses 形状漏给 chat 客户端（内容与 object 全错）。
+      let bridgedText = ""
+      try { bridgedText = await readText(res, { limit: MAX_ERR_BODY, ms: idleTimeoutMs, signal: request.signal }) }
+      catch (error) {
+        if (isAbortError(error) || request.signal.aborted) return errorResponse(499, CODES.requestCancelled, "请求已取消")
+      }
+      let bridgedPayload = null
+      try { bridgedPayload = bridgedText ? JSON.parse(bridgedText) : null } catch { bridgedPayload = null }
+      if (bridgedPayload && (bridgedPayload.error || bridgedPayload.type === "error"))
+        return errorResponseOf(asApiError(502, bridgedPayload, { retryAfter: retryAfterSeconds(res.headers.get("retry-after")) }))
+      if (!bridgedPayload || typeof bridgedPayload !== "object")
+        return errorResponse(502, CODES.upstream, "上游返回了无法解析的响应")
+      const translator = createTranslator({ model })
+      const frames = []
+      frames.push(...translator.event({ type: "response.completed", response: bridgedPayload }))
+      if (translator.state.error) return bridgeFailure(bridgeEventError(translator.state.error), request.signal, translator)
+      if (!translator.state.done) frames.push(...translator.event({ type: "response.incomplete", response: bridgedPayload }))
+      if (!wantStream) return Response.json(aggregateChatCompletion(translator, { model }))
+      const encoder = new TextEncoder()
+      const body = new ReadableStream({
+        start(controller) {
+          for (const frame of frames) controller.enqueue(encoder.encode(`data: ${frame}\n\n`))
+          for (const frame of translator.finish()) controller.enqueue(encoder.encode(`data: ${frame}\n\n`))
+          controller.close()
+        },
+      })
+      return new Response(body, { headers: {
+        "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache", "x-magpie-sse": "1",
+      } })
     }
 
     // B2：200 按【响应】content-type 的 MIME essence 分路，不由请求体 stream 标志决定，

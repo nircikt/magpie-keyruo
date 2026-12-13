@@ -18,7 +18,9 @@ export const CODES = {
 // O9：429 Retry-After 鲁棒解析——数字秒透传封顶 60；非数字才试 HTTP-date 按瞬时换算 clamp[1,60]；
 // 缺失/0/负/非法回退默认 60。数字串只走数字分支，绝不进 Date.parse（V8 会把 "0"/"-3" 当过去日期）。
 export function retryAfterSeconds(value, nowMs = Date.now()) {
-  const s = String(value ?? "").trim()
+  // CF-E4：敌意对象（{toString:null,valueOf:null}）裸 String() 会 TypeError——回退默认 60。
+  let s = ""
+  try { s = String(value ?? "").trim() } catch { return 60 }
   if (s !== "") {
     if (/^\d+(?:\.\d+)?$/.test(s)) {
       const n = Number(s)
@@ -133,7 +135,12 @@ const hasAny = (text, words) => words.some((w) => text.includes(w))
 export function isAuthCode(code, msg = "") {
   const c = normCode(code)
   const m = safeText(msg).toLowerCase()
-  return AUTH_CODES.has(c) || /token已失效|登录已过期|api[_ ]?key[_ ]?(required|invalid|disabled)/i.test(m)
+  // CF-E2：词序变体（"Invalid API key"/"Incorrect API key provided"/"api key is invalid"）
+  // 同样是精确认证失败——漏判会让 200 信封里的会话失效静默降级成 invalid_request。
+  // 仍只认 api key 紧邻的精确词，绝不放宽到裸 token/expired（"model requires premium token" 是模型级）。
+  return AUTH_CODES.has(c)
+    || /token已失效|登录已过期|api[_ ]?key[_ ]?(required|invalid|disabled)/i.test(m)
+    || /(invalid|incorrect|missing|disabled)[_ ]+api[_ ]?key|api[_ ]?key[_ ]+(is[_ ]+)?(invalid|required|disabled|missing)/i.test(m)
 }
 
 export function isCreditCode(code, msg = "") {
@@ -185,7 +192,10 @@ export function asApiError(status, payload, { retryAfter } = {}) {
 
 // 把 ApiError 转成 Response（429 自动带 retry-after）
 // P3：upstreamFailure() 已删除（全模板零调用的死导出）
+// CF-E1/CF-E5：null/undefined/普通 Error 不得 TypeError 崩（兜底 502）；
+// retry-after 头只写有限正数——NaN/字符串/负数绝不进头（宿主会按垃圾秒数退避）。
 export function errorResponseOf(error) {
-  const headers = error.retryAfter ? { "retry-after": String(error.retryAfter) } : {}
-  return errorResponse(error.status, error.code, error.message, headers)
+  const retry = error?.retryAfter
+  const headers = Number.isFinite(retry) && retry > 0 ? { "retry-after": String(retry) } : {}
+  return errorResponse(error?.status, error?.code ?? CODES.upstream, error?.message, headers)
 }

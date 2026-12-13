@@ -73,11 +73,18 @@ export function chooseKey(records, modelId, owner = "") {
 }
 
 // 请求体里的 model 字段（chat/completions 与 responses 同名）；坏 JSON 一律返回空串。
+// CF-K1..K4：剥 BOM（与 readJson 同口径）；未解析模板串（${X}/{{X}}）、控制字符、
+// 超长（>256）model 不是模型名——透传会污染路由/缓存键/日志，一律空串走缺 model 闸。
+const MODEL_ID_MAX = 256
 export function modelOfBody(body) {
   if (typeof body !== "string" || !body) return ""
   try {
-    const parsed = JSON.parse(body)
-    return textOf(parsed?.model)
+    const parsed = JSON.parse(body.replace(/^\uFEFF/, ""))
+    const model = textOf(parsed?.model)
+    if (!model || model.length > MODEL_ID_MAX) return ""
+    if (/\$\{|\{\{/.test(model)) return ""
+    if (/[\u0000-\u001f\u007f]/.test(model)) return ""
+    return model
   } catch {
     return ""
   }

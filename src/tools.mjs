@@ -29,7 +29,7 @@ import { maskCode, scrubCode, scrubValue } from "./mask.mjs"
 import {
   HISTORY_PAGE_SIZE_MAX, MAX_CODE_LENGTH, PANEL_TIMEOUT_MS, PANEL_UA,
   classifyPanelError, fetchMe, fetchRedeemHistory, redeemOnce, refreshPanelSession,
-  failureOf, numOrNull, positiveMs,
+  failureOf, numOrNull, positiveMs, safeText,
 } from "./panel.mjs"
 
 const DEADLINE_MS = 45_000
@@ -98,7 +98,7 @@ export function credentialOf(auth) {
 export function pickAccountRecord(store, want = "") {
   const all = accountRecords(store)
   const accounts = all.map((rec) => rec.key)
-  const w = String(want ?? "").trim()
+  const w = safeText(want).trim()
   if (!w) {
     const withPanel = all.find((item) => credentialOf(item.auth).token)
     return { rec: withPanel ?? all[0] ?? null, accounts }
@@ -106,8 +106,8 @@ export function pickAccountRecord(store, want = "") {
   const rec = all.find((item) =>
     item.key === w ||
     item.key === `${PROVIDER}#${w}` ||
-    String(item.auth?.metadata?.email ?? "") === w ||
-    String(item.auth?.accountId ?? "") === w
+    safeText(item.auth?.metadata?.email) === w ||
+    safeText(item.auth?.accountId) === w
   ) ?? null
   return { rec, accounts }
 }

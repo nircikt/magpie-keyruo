@@ -141,12 +141,15 @@ const UI_STYLE = readFileSync(new URL("../ui/redeem.css", import.meta.url), "utf
 // The page also refuses to auto-post unless it was reached from this service: a remote page can
 // still navigate a victim here top-level, and an auto-post there would launch Telegram unasked.
 function checkinPage(port, token) {
-  return `<!doctype html><html lang="zh"><meta charset="utf-8"><title>KeyRuo 签到</title><style>${UI_STYLE}</style><body class="entry"><p id="msg" class="note" role="status" aria-live="polite" style="padding:0 12px">正在唤起 Telegram 机器人 @keyruobot…</p><p class="note" style="padding:0 12px">若没有弹出窗口，请手动访问 <a href="${CHECKIN_URL}" target="_blank" rel="noopener noreferrer">${CHECKIN_URL}</a>。</p><div class="bar" style="padding:0 12px"><a class="linkbtn" href="http://localhost:${port}/">返回兑换页</a></div><script>
+  return `<!doctype html><html lang="zh"><meta charset="utf-8"><title>KeyRuo 签到</title><style>${UI_STYLE}</style><body class="entry"><p id="msg" class="note" role="status" aria-live="polite" style="padding:0 12px">正在唤起 Telegram 机器人 @keyruobot…</p><p class="note" style="padding:0 12px">若没有弹出窗口，请手动访问 <a href="${CHECKIN_URL}" target="_blank" rel="noopener noreferrer">${CHECKIN_URL}</a>。</p><div class="bar" style="padding:0 12px"><button id="launch-checkin" type="button" hidden>唤起 Telegram 机器人</button><a class="linkbtn" href="http://localhost:${port}/">返回兑换页</a></div><script>
 const TOKEN=${jsonEscape(token)};
-const FROM_SERVICE=(document.referrer||'').startsWith(location.origin);
+const REFERRER=(()=>{try{return new URL(document.referrer).origin}catch{return ''}})();
+const FROM_SERVICE=REFERRER===location.origin&&document.referrer===location.origin+'/';
 const resize=()=>parent.postMessage({magpie:1,method:'size',params:{height:Math.min(320,Math.max(190,Math.ceil(document.body.getBoundingClientRect().height)))}},'*');
 new ResizeObserver(resize).observe(document.body);resize();
-(async()=>{if(!FROM_SERVICE){document.getElementById('msg').textContent='请从兑换页点击「每日签到」，或手动访问 ${CHECKIN_URL}';resize();return;}try{const r=await fetch(new URL('api/checkin',location.href),{method:'POST',headers:{'x-keyruo-ui-token':TOKEN,'content-type':'application/json'},body:'{}'});document.getElementById('msg').textContent=r.ok?'已唤起 Telegram 机器人 @keyruobot。':'自动唤起失败，请手动访问 https://t.me/keyruobot';}catch(e){document.getElementById('msg').textContent='自动唤起失败，请手动访问 https://t.me/keyruobot';}resize();})();
+async function launch(){const b=document.getElementById('launch-checkin');b.disabled=true;document.getElementById('msg').textContent='正在唤起 Telegram 机器人 @keyruobot…';try{const r=await fetch(new URL('api/checkin',location.href),{method:'POST',headers:{'x-keyruo-ui-token':TOKEN,'content-type':'application/json'},body:'{}'});document.getElementById('msg').textContent=r.ok?'已唤起 Telegram 机器人 @keyruobot。':'自动唤起失败，请手动访问 https://t.me/keyruobot';}catch(e){document.getElementById('msg').textContent='自动唤起失败，请手动访问 https://t.me/keyruobot';}finally{b.disabled=false;resize();}}
+document.getElementById('launch-checkin').onclick=launch;
+(async()=>{if(!FROM_SERVICE){document.getElementById('msg').textContent='请从兑换页点击「每日签到」，或点击按钮手动唤起；也可直接访问 ${CHECKIN_URL}';document.getElementById('launch-checkin').hidden=false;resize();return;}await launch();})();
 <\/script></body></html>`
 }
 
@@ -235,8 +238,9 @@ function submissionJournal(storeDir, inMemory) {
           try { entry = JSON.parse(readFileSync(join(directory, hash + ".json"), "utf8")) } catch {}
           return duplicate(entry)
         }
+        if (fd !== undefined) { try { unlinkSync(join(directory, hash + ".json")) } catch { /* An incomplete claim remains fail-closed. */ } }
         throw uiError(503, "提交记录写入失败，本次兑换未提交，请检查插件存储目录。")
-      } finally { if (fd !== undefined) closeSync(fd) }
+      } finally { if (fd !== undefined) try { closeSync(fd) } catch {} }
     },
     finish(hash, result, account) {
       const definitiveFailure = result?.success === false && !result.ambiguous && !result.do_not_retry
@@ -408,17 +412,42 @@ async function persistentToken(storeDir) {
 // mismatch (the GUI then keeps serving the OLD page until magpie restarts) or becomes a follower
 // that polls every second forever. Retire the previous instances for the same store+port first.
 const activeServices = new Map()
+const serviceStarts = new Map()
+async function withServiceStart(key, operation) {
+  if (!key) return operation()
+  const previous = serviceStarts.get(key) || Promise.resolve()
+  let release
+  const current = new Promise(resolve => { release = resolve })
+  const tail = previous.catch(() => {}).then(() => current)
+  serviceStarts.set(key, tail)
+  await previous.catch(() => {})
+  try { return await operation() }
+  finally {
+    release()
+    if (serviceStarts.get(key) === tail) serviceStarts.delete(key)
+  }
+}
 export function activeServiceCount() {
   let total = 0
   for (const set of activeServices.values()) total += set.size
   return total
 }
-export async function startRedeemUI({ port = 3499, tools, storeDir, readStore, version = VERSION, gatewayPort = 3425, refreshHost, followerIntervalMs = 1000, bodyTimeoutMs = 15000, openCheckin = launchTelegramCheckin } = {}) {
+export function startRedeemUI(options = {}) {
+  const port = options.port ?? 3499
   const requestedPort = port === 0 ? 0 : uiPortOf(port)
-  if (!tools?.redeem_code?.execute || !tools?.redeem_history?.execute) throw new Error("KeyRuo UI 缺少兑换工具")
-  const storeIdentity = createHash("sha256").update(resolve(String(storeDir || ".")).toLowerCase()).digest("hex")
+  const storeIdentity = createHash("sha256").update(resolve(String(options.storeDir || ".")).toLowerCase()).digest("hex")
   const registryKey = requestedPort === 0 ? null : `${storeIdentity}:${requestedPort}`
+  // A start queued behind a predecessor must be cancellable before it binds. The caller still
+  // awaits this for the instance; close() on the pending start retires it without a bind.
+  let cancelStart
+  const startup = withServiceStart(registryKey, () => startRedeemUIInstance(options, requestedPort, storeIdentity, registryKey, cancel => { cancelStart = cancel }))
+  startup.close = () => { cancelStart?.(); return Promise.resolve() }
+  return startup
+}
+async function startRedeemUIInstance({ port = 3499, tools, storeDir, readStore, version = VERSION, gatewayPort = 3425, refreshHost, followerIntervalMs = 1000, bodyTimeoutMs = 15000, toolTimeoutMs = 45000, openCheckin = launchTelegramCheckin } = {}, requestedPort, storeIdentity, registryKey, registerCancel) {
+  if (!tools?.redeem_code?.execute || !tools?.redeem_history?.execute) throw new Error("KeyRuo UI 缺少兑换工具")
   const self = { close: async () => {} }
+  let closed = false, owned = false, watcher, inflight, closing
   const deregister = () => {
     if (!registryKey) return
     const set = activeServices.get(registryKey)
@@ -432,12 +461,17 @@ export async function startRedeemUI({ port = 3499, tools, storeDir, readStore, v
     if (!set) { set = new Set(); activeServices.set(registryKey, set) }
     const previous = [...set]
     set.add(self)
-    for (const entry of previous) { try { await entry.close() } catch { /* a dying peer must not block the new one */ } }
+    self.close = async () => { closed = true; deregister() }
+    registerCancel?.(self.close)
+    for (const entry of previous) { try { await entry.close() } catch { /* The bind below determines ownership; never infer it from close. */ } }
+    // A caller may close this handle while it waits for a predecessor. Never bind after that.
+    if (closed) { deregister(); return Object.assign(self, { port: requestedPort, reused: false }) }
   }
   const token = await persistentToken(storeDir)
   const pending = new Set()
   const journal = submissionJournal(storeDir, !!readStore && !storeDir)
   const bodyTimeout = Number.isFinite(bodyTimeoutMs) && bodyTimeoutMs > 0 ? Math.min(60000, Math.max(1, bodyTimeoutMs)) : 15000
+  const toolTimeout = Number.isFinite(toolTimeoutMs) && toolTimeoutMs > 0 ? Math.min(45000, Math.max(1, toolTimeoutMs)) : 45000
   const accountID = (key) => createHash("sha256").update(key).digest("hex").slice(0, 16)
   const load = () => {
     const out = readStore ? { ok: true, store: readStore() } : readAuthStore(join(storeDir, "plugin-auth.json"))
@@ -463,7 +497,7 @@ export async function startRedeemUI({ port = 3499, tools, storeDir, readStore, v
   const server = createServer(async (req, res) => {
     const actualPort = server.address()?.port
     const allowedHosts = new Set([`127.0.0.1:${actualPort}`, `localhost:${actualPort}`])
-    const headers = { "cache-control": "no-store", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer" }
+    const headers = { "cache-control": "no-store", "x-content-type-options": "nosniff", "referrer-policy": "same-origin" }
     // submitted:false is proven by a zero tool-execution count on the write path, never inferred
     // from the HTTP status class. A read-path (history) error carries no redemption field at all.
     let executions = 0
@@ -496,14 +530,19 @@ export async function startRedeemUI({ port = 3499, tools, storeDir, readStore, v
       }
       if (!path.startsWith("/api/")) return reply(404, { message: "入口不存在" })
       const origin = req.headers.origin
+      // The panel runs in a sandboxed iframe, so its own requests arrive with Origin: null and
+      // cross-site Fetch Metadata: a Fetch Metadata gate would break the real page. The 64-hex
+      // token, which a foreign page cannot read, is the write gate; the origin allowlist only
+      // stops a named remote origin from being accepted.
       if (origin !== "null" && origin !== `http://127.0.0.1:${actualPort}` && origin !== `http://localhost:${actualPort}`) return reply(403, { message: "页面来源不匹配", code: "UI_ORIGIN_REJECTED" })
       cors = { "access-control-allow-origin": origin, "vary": "Origin" }
       if (req.method === "OPTIONS") return reply(204, null, { ...cors, "access-control-allow-methods": "GET, POST", "access-control-allow-headers": "content-type, x-keyruo-ui-token" })
       const given = req.headers["x-keyruo-ui-token"]
       if (typeof given !== "string" || !/^[0-9a-f]{64}$/.test(given) || !timingSafeEqual(Buffer.from(given), Buffer.from(token))) return reply(403, { message: "页面已过期，请重新打开 KeyRuo 编辑页", code: "UI_TOKEN_STALE" }, cors)
       if (path === "/api/checkin" && req.method === "POST") {
+        if (!String(req.headers["content-type"] || "").toLowerCase().startsWith("application/json")) return reply(415, { message: "请求必须使用 application/json" }, cors)
         await bodyOf(req, bodyTimeout)
-        openCheckin()
+        await openCheckin()
         return reply(200, { success: true, url: CHECKIN_URL })
       }
       if (path === "/api/accounts" && req.method === "GET") {
@@ -542,9 +581,35 @@ export async function startRedeemUI({ port = 3499, tools, storeDir, readStore, v
       if (previous) return reply(200, { ...publicResult(previous), duplicate: true }, cors)
       pending.add(account)
       try {
-        let result
-        try { executions++; result = await tools.redeem_code.execute({ account, code: args.code }, ctx) }
-        catch { result = { success: false, ambiguous: true, do_not_retry: true, message: "兑换处理意外结束，请先查兑换历史确认结果" } }
+        let result, timer, expired = false, onAbort, resolveAbort, interrupted = false
+        const timeout = new Promise(resolve => {
+          timer = setTimeout(() => {
+            expired = true
+            resolve({ success: false, ambiguous: true, do_not_retry: true, timed_out: true, message: "兑换等待超时，服务端是否执行未知，请先查兑换历史，不要重复提交" })
+          }, toolTimeout)
+          timer.unref?.()
+        })
+        try {
+          executions++
+          const execution = Promise.resolve().then(() => tools.redeem_code.execute({ account, code: args.code }, ctx))
+          execution.catch(() => {})
+          const abort = new Promise(resolve => {
+            resolveAbort = resolve
+            if (ctrl.signal.aborted) { interrupted = true; resolve(null); return }
+            onAbort = () => { interrupted = true; resolve(null) }
+            ctrl.signal.addEventListener("abort", onAbort, { once: true })
+          })
+          result = await Promise.race([execution, timeout, abort])
+          // Give an aborted tool a bounded chance to report its authoritative send boundary.
+          // cancelled:true means pre-send and releases the claim; ambiguous means post-send.
+          if (!result && interrupted) {
+            let graceTimer
+            result = await Promise.race([execution, new Promise(resolve => { graceTimer = setTimeout(() => resolve(null), 250); graceTimer.unref?.() })])
+            clearTimeout(graceTimer)
+          }
+          if (!result) result = { success: false, ambiguous: true, do_not_retry: true, message: "兑换连接已中断，服务端是否执行未知，请先查兑换历史，不要重复提交" }
+        } catch { result = { success: false, ambiguous: true, do_not_retry: true, message: "兑换处理意外结束，请先查兑换历史确认结果" } }
+        finally { clearTimeout(timer); if (onAbort) ctrl.signal.removeEventListener("abort", onAbort); if (expired) ctrl.abort() }
         result = publicResult(result, args.code)
         if (result.success) result.host_refresh = notifyRefresh()
         try { journal.finish(hash, result, opaqueID) }
@@ -560,7 +625,6 @@ export async function startRedeemUI({ port = 3499, tools, storeDir, readStore, v
   server.requestTimeout = 50_000
   server.headersTimeout = 10_000
   server.keepAliveTimeout = 1000
-  let closed = false, owned = false, watcher, inflight, closing
   const interval = Number.isFinite(followerIntervalMs) && followerIntervalMs > 0
     ? Math.min(2_147_483_647, Math.max(1, followerIntervalMs)) : 1000
   const matches = r => r?.service === MARKER && r?.version === version && r?.storeIdentity === storeIdentity
@@ -586,7 +650,7 @@ export async function startRedeemUI({ port = 3499, tools, storeDir, readStore, v
     closing = (async () => {
       // A pending listen can succeed after close starts. Drain it before closing the listener.
       await inflight
-      if (owned) await new Promise(resolve => { server.close(resolve); server.closeIdleConnections?.() })
+      if (owned) await new Promise(resolve => { server.close(resolve); server.closeAllConnections?.() })
       owned = false
       deregister()
     })()
@@ -618,5 +682,7 @@ export async function startRedeemUI({ port = 3499, tools, storeDir, readStore, v
     reused = true
     watch()
   }
-  return { port: reused ? requestedPort : server.address().port, reused, close }
+  // The registry and the caller must share one handle: retiring a predecessor and a caller's
+  // close() have to act on the same state, or a reload can outlive the instance it replaced.
+  return Object.assign(self, { port: reused ? requestedPort : server.address().port, reused })
 }

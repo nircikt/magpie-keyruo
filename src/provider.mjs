@@ -26,6 +26,14 @@ export const MODEL_DEFS = [
 // 统一产模型条目：静态(config)与动态(provider.models)共用，避免两处字段漂移。
 // F4：上游 id 用 api.id 表达（0.1.5560 契约）。
 // G8：顶层工具字段按位置选 toolcall(动态)/tool_call(静态)；capabilities 内恒为 toolcall。
+// CF-P1..P6：rate/toolcall/attachment/name/modalities/caps 全部形状守卫——
+// 上游畸形值（字符串布尔/NaN/对象/字符串模态）不得漏进宿主注册与 UI。
+const boolOr = (v, fallback) => (typeof v === "boolean" ? v : fallback)
+const finiteRate = (v) => (Number.isFinite(v) && v >= 0 ? v : undefined)
+const capsOf = (v) => (v && typeof v === "object" && !Array.isArray(v)
+  ? Object.fromEntries(Object.entries(v).filter(([, x]) => typeof x === "boolean"))
+  : {})
+const stringList = (v) => Array.isArray(v) && v.every((i) => typeof i === "string")
 export function modelEntry(def, { dynamic = false } = {}) {
   const topToolKey = dynamic ? "toolcall" : "tool_call"
   const upstreamId = def.upstreamId ?? def.id
@@ -38,29 +46,36 @@ export function modelEntry(def, { dynamic = false } = {}) {
   const cost = def.cost && typeof def.cost === "object" && !Array.isArray(def.cost)
     ? Object.fromEntries(Object.entries(def.cost).filter(([, value]) => Number.isFinite(value)))
     : undefined
+  const toolcall = boolOr(def.toolcall, true)
+  const attachment = def.attachment === true
+  const name = typeof def.name === "string" && def.name.trim() ? def.name : def.id
+  const modalities = def.modalities && typeof def.modalities === "object" && !Array.isArray(def.modalities)
+    && stringList(def.modalities.input) && stringList(def.modalities.output)
+    ? { input: [...def.modalities.input], output: [...def.modalities.output] }
+    : {
+        input: stringList(def.inputModalities) ? [...def.inputModalities] : ["text"],
+        output: stringList(def.outputModalities) ? [...def.outputModalities] : ["text"],
+      }
   return {
     id: def.id,
-    name: def.name ?? def.id,
+    name,
     api: { id: upstreamId, url: def.url ?? BASE, npm: SDK },
     status: "active",
     limit: { context: contextLimit, output: outputLimit },
-    [topToolKey]: def.toolcall ?? true,
-    attachment: def.attachment ?? false,
+    [topToolKey]: toolcall,
+    attachment,
     free: def.free === true,               // 只认厂商声明，不从 rate 反推
-    rate: def.rate,
+    rate: finiteRate(def.rate),
     // B10：契约形状 cost:{input,output,...}；free 给全零对象，非 free 无数据整个省略
     cost: def.free ? { input: 0, output: 0 } : cost,
     capabilities: {
-      reasoning: def.reasoning ?? false,
-      attachment: def.attachment ?? false,
-      toolcall: def.toolcall ?? true,      // capabilities 内恒为 toolcall
-      input: { ...TEXT_ONLY, ...(def.inputCaps ?? def.input ?? {}) },
-      output: { ...TEXT_ONLY, ...(def.outputCaps ?? {}) },
+      reasoning: boolOr(def.reasoning, false),
+      attachment,
+      toolcall,                            // capabilities 内恒为 toolcall
+      input: { ...TEXT_ONLY, ...capsOf(def.inputCaps ?? def.input) },
+      output: { ...TEXT_ONLY, ...capsOf(def.outputCaps) },
     },
-    modalities: def.modalities ?? {
-      input: def.inputModalities ?? ["text"],
-      output: def.outputModalities ?? ["text"],
-    },
+    modalities,
   }
 }
 
