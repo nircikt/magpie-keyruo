@@ -59,7 +59,7 @@ async function fixture(t, execute = async ({ account }) => ({ success: true, acc
 }
 
 async function runPage(html, fetchImpl, base = "http://localhost:3499/") {
-  const elements = Object.fromEntries(["account", "code", "redeem", "lookup", "reload", "status", "history", "hint"].map(id => [id, { value: "", disabled: false, textContent: "", replaceChildren() {}, append() {} }]))
+  const elements = Object.fromEntries(["account", "code", "redeem", "lookup", "reload", "status", "history", "hint", "checkin"].map(id => [id, { value: "", disabled: false, textContent: "", replaceChildren() {}, append() {}, addEventListener() {} }]))
   let reloads = 0
   const script = new Script(/<script>([\s\S]*?)<\/script>/.exec(html)[1])
   await script.runInNewContext({

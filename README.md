@@ -27,6 +27,12 @@ KeyRuo（KEY RUO / api.keyruo.com）的 magpie provider 插件：把该站点的
 - 凭据读取器抛错/宿主取消 → `kept`（取消带 `cancelled:true`），不裸抛、不废账号；body 读取限时限量（1MiB 帽）
 - 超时（默认 15s，可注入）只给 `error`，不标 `expired`
 
+## v0.3.6 更新
+
+- **面板「每日签到」入口**：兑换入口页与兑换页面都加了「每日签到」链接，指向 `https://t.me/keyruobot`（`target="_blank" rel="noopener noreferrer"`）。签到本身在 Telegram 机器人内完成：打开后点机器人键盘上的「每日签到」即可（每天 +100 积分，连签 3 天起每次 +300）。
+- 宿主面板 iframe 可能不带 `allow-popups`，所以点击时先 `window.open`，被拦下就改为让面板自身导航到该地址并提示手动访问，点击不会静默失效；签到链接不受兑换 busy 状态禁用，也不参与 `controls()`。
+- 测试：新增 `tests/checkin-link.test.mjs` 6 例（入口页/服务页链接形状、popup 成功与失败两条分支），旧页面桩补 `checkin` 元素（仅补桩，不改断言）。
+
 ## v0.3.5 更新
 
 - **令牌锁崩溃回收（复审回归修复）**：`keyruo-ui-token.json.lock` 内写 owner.json（pid/ts/token，fsync）；死 pid（`kill(0)` 仅 ESRCH 判死，其余视活）与 ownerless 残留锁（mtime 30s 宽限）原子 rename 搬走，搬后复读 raw+ino+mtime 重判 stale、不符即恢复，释放精确比对 owner。首写窗口进程被杀不再让该配置目录的持久令牌永久退化为进程内随机值；valid-token 快路径保留。
@@ -127,7 +133,7 @@ magpie provider test keyruo
 ```powershell
 node --test --test-timeout=20000 tests/*.test.mjs
 node scripts/check.mjs
-node scripts/verify-release.mjs . v0.3.5 github:nircikt/magpie-keyruo#<sha>
+node scripts/verify-release.mjs . v0.3.6 github:nircikt/magpie-keyruo#<sha>
 ```
 
 ## 逆向依据

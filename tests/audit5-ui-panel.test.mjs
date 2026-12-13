@@ -22,7 +22,7 @@ async function fixture(t, extra={}) {
  return {svc,base,html,token,api}
 }
 async function page(html, response) {
- const e=Object.fromEntries(['account','code','redeem','lookup','reload','status','history','hint'].map(k=>[k,{value:'',disabled:false,textContent:'',replaceChildren(){},append(){}}]))
+ const e=Object.fromEntries(['account','code','redeem','lookup','reload','status','history','hint','checkin'].map(k=>[k,{value:'',disabled:false,textContent:'',replaceChildren(){},append(){},addEventListener(){}}]))
  new Script(/<script>([\s\S]*?)<\/script>/.exec(html)[1]).runInNewContext({document:{getElementById:k=>e[k],createElement:()=>({}),body:{getBoundingClientRect:()=>({height:200})}},parent:{postMessage(){}},ResizeObserver:class{observe(){}},URL,location:{href:'http://localhost:3499/',reload(){}},fetch:async url=>String(url).endsWith('/accounts')?{ok:true,json:async()=>({accounts:[{id:ID,label:'fixture',panel:true}]})}:response})
  await delay(5); e.account.value=ID;e.code.value='fixture-code';e.code.oninput();return e
 }

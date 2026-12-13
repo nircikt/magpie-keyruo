@@ -1,6 +1,6 @@
 {
   "name": "magpie-keyruo",
-  "version": "0.3.5",
+  "version": "0.3.6",
   "description": "KeyRuo provider plugin for magpie — API key or panel-account sign-in, dynamic model catalog, SSE relay, real /v1/usage quota, redeem-code tools",
   "type": "module",
   "main": "./index.mjs",

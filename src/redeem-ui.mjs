@@ -31,8 +31,8 @@ function page(token) {
 <style>${UI_STYLE}\nselect,input{height:27px}</style>
 <body><label>兑换至<select id="account" aria-label="目标账号"><option value="">正在读取…</option></select></label><div id="hint" class="note"></div>
 <label>兑换码<input id="code" type="password" autocomplete="off" spellcheck="false" maxlength="${MAX_CODE_LENGTH}" placeholder="粘贴兑换码，不是 sk API key"></label>
-<div class="bar"><button id="redeem" type="button" disabled>确认兑换</button><button id="lookup" type="button" disabled>兑换历史</button><button id="reload" type="button">重新载入</button></div>
-<p id="status" role="status" aria-live="polite"></p><div id="history" role="status" aria-live="polite"></div><p class="note footnote">兑换后余额自动更新 · 结果待核实时，请先查历史</p>
+<div class="bar"><button id="redeem" type="button" disabled>确认兑换</button><button id="lookup" type="button" disabled>兑换历史</button><button id="reload" type="button">重新载入</button><a id="checkin" class="linkbtn" href="https://t.me/keyruobot" target="_blank" rel="noopener noreferrer">每日签到</a></div>
+<p id="status" role="status" aria-live="polite"></p><div id="history" role="status" aria-live="polite"></div><p class="note footnote">兑换后余额自动更新 · 结果待核实时，请先查历史 · 每日签到在 Telegram 机器人内完成（打开后点「每日签到」）</p>
 <script>
 const TOKEN=${jsonEscape(token)};
 const $=id=>document.getElementById(id);let busy=false, ready=false;const uncertain=new Set();
@@ -41,6 +41,7 @@ new ResizeObserver(resize).observe(document.body);resize();
 function controls(){const a=$('account').value;$('redeem').disabled=busy||!ready||!a||!$('code').value.trim()||uncertain.has(a);$('lookup').disabled=busy||!ready||!a;$('account').disabled=busy;$('code').disabled=busy;$('reload').disabled=busy;}
 const errorMessage=e=>e.status===403?((e.code==='UI_HOST_REJECTED'||e.code==='UI_ORIGIN_REJECTED'||(e.code&&e.code!=='UI_TOKEN_STALE'))?e.message:'页面已更新，请点击「重新载入」后重新选择账号。'):e.message;
 $('reload').onclick=()=>{if(!busy)location.reload();};
+$('checkin').addEventListener('click',event=>{event.preventDefault();let opened=null;try{opened=window.open('https://t.me/keyruobot','_blank')}catch{}if(opened)return;$('status').textContent='若没有自动打开 Telegram，请手动访问 https://t.me/keyruobot';location.href='https://t.me/keyruobot';});
 async function api(path,body){const r=await fetch(new URL(path,location.href),{method:body?'POST':'GET',headers:{'x-keyruo-ui-token':TOKEN,...(body?{'content-type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})});let out;try{out=await r.json();}catch(e){if(r.ok)throw e;}if(!r.ok)throw Object.assign(new Error(out?.message||'请求失败'),{status:r.status,code:out?.code,submitted:out?.submitted});return out;}
 async function load(){try{const r=await api('api/accounts');$('account').replaceChildren();const first=document.createElement('option');first.value='';first.textContent='请选择目标账号';$('account').append(first);for(const a of r.accounts){const o=document.createElement('option');o.value=a.id;o.textContent=a.label+(a.panel?'':'（请先用面板账号登录）');o.disabled=!a.panel;$('account').append(o);if(a.uncertain)uncertain.add(a.id);}ready=true;$('hint').textContent=r.accounts.length?'':'请先在 KeyRuo 登录方式中选择「面板账号（邮箱+密码）」。';}catch(e){$('status').textContent=errorMessage(e)}controls();resize();}
 $('code').oninput=controls;$('account').onchange=()=>{controls();$('history').textContent='';$('status').textContent=uncertain.has($('account').value)?'这个账号有待核实的提交，请先查看兑换历史。':'';};

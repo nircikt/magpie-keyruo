@@ -54,7 +54,7 @@ test("page policy and account list never expose credentials", async t => {
   assert.deepEqual(JSON.parse(raw).accounts.map(a => [a.id, a.panel]), [[ID("keyruo#a"), true], [ID("keyruo#b"), false]])
 })
 async function runPage(html, fetchImpl, base = "http://localhost:3499/") {
-  const elements = Object.fromEntries(["account", "code", "redeem", "lookup", "reload", "status", "history", "hint"].map(id => [id, { value: "", disabled: false, textContent: "", replaceChildren() {}, append() {} }]))
+  const elements = Object.fromEntries(["account", "code", "redeem", "lookup", "reload", "status", "history", "hint", "checkin"].map(id => [id, { value: "", disabled: false, textContent: "", replaceChildren() {}, append() {}, addEventListener() {} }]))
   let reloads = 0
   const script = new Script(/<script>([\s\S]*?)<\/script>/.exec(html)[1])
   await script.runInNewContext({
