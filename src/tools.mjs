@@ -15,6 +15,8 @@
 //   R8 INVALID_TOKEN / 裸 401 也刷新一次；刷新后仍失败才 fatal。
 //   R9 所有面板请求（含刷新）统一 cred.ua，杜绝 UA 漂移导致 session family 被撤销。
 //   R10 限额读取/严格成功判定见 panel.mjs；本文件负责 deadline、取消语义与脱敏输出。
+//   A4-T1/T2 磁盘路径刷新共享核心不带调用方 signal：取消只脱离调用方，已发出的一次性
+//      RT 轮换跑完并落盘（下次采纳、零再刷）；锁等待阶段取消仍即时终止、零网络。
 import { existsSync, readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
@@ -333,11 +335,20 @@ export function createKeyRuoTools({
   // 模块级 dedupeByToken 跨工厂实例共享；测试使用独立 RT 隔离，不隔离生产实例。
   const refreshShared = async (accountKey, cred, signal, hopTimeoutMs, loaded, generation, remainingMs) => {
     if (loaded.file && typeof writeStore !== "function") {
-      return rotateStoredSession({ hostFile: loaded.file, account: accountKey, generation, credential: cred,
+      const work = rotateStoredSession({ hostFile: loaded.file, account: accountKey, generation, credential: cred,
         signal, timeoutMs: remainingMs,
-        refresh: (remaining) => refreshPanelSession({ refreshToken: cred.refresh, ua: cred.ua, fetchImpl, signal,
+        // 刷新 POST 是共享核心，不带调用方 signal：取消只让调用方脱离等待（raceAbort），
+        // 已发出的一次性 RT 轮换必须跑完并落盘——否则下一次刷新拿已烧掉的 RT 必败（AE10）。
+        // 锁等待阶段仍接 signal：未发出任何网络请求时取消即终止，不留后台僵尸。
+        refresh: (remaining) => refreshPanelSession({ refreshToken: cred.refresh, ua: cred.ua, fetchImpl,
           timeoutMs: Math.min(hopCapMs, remaining) }),
       })
+      if (!signal) return work
+      try { return await raceAbort(work, signal) }
+      catch (error) {
+        if (isAbortError(error)) return { ok: false, aborted: true, message: "刷新已取消" }
+        throw error
+      }
     }
     const key = JSON.stringify(["keyruo-panel", accountKey, cred.refresh])
     const shared = dedupeByToken(key, async () => {

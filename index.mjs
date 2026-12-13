@@ -125,14 +125,17 @@ export const KeyRuoPlugin = async (input, options) => {
     config: async (cfg) => {
       // 宿主在插件选项未配置时可能给 null（KNOWN_ISSUES: readOptions(null) 实测）；null 上写属性 = 抛 TypeError 炸宿主
       if (cfg == null || typeof cfg !== "object") return
-      cfg.provider ??= {}
-      cfg.provider[PROVIDER] ??= {
-        name: PROVIDER_NAME,
-        npm: SDK,
-        api: BASE,
-        models: modelsForConfig(),          // 未登录也有静态模型
-        searches: false,
-      }
+      try {
+        cfg.provider ??= {}
+        if (cfg.provider == null || typeof cfg.provider !== "object") return
+        cfg.provider[PROVIDER] ??= {
+          name: PROVIDER_NAME,
+          npm: SDK,
+          api: BASE,
+          models: modelsForConfig(),          // 未登录也有静态模型
+          searches: false,
+        }
+      } catch { /* 冻结/敌意宿主 draft 不能炸掉其他插件注册；已有用户配置保持原样 */ }
     },
 
     auth: {
@@ -198,8 +201,14 @@ export const KeyRuoPlugin = async (input, options) => {
             fetch: () => errorResponse(401, "sign_in_required", "请先登录 KeyRuo", { "x-magpie-sign-in": "expired" }),
           }
         }
-        const a = await getAuth()               // G16：不存模块级 getAuthRef，避免多账号串号
         const base = { baseURL: BASE, headers: { "user-agent": USER_AGENT } }
+        // A4/W12：getAuth 抛错（宿主重载/IPC 窗口）是瞬态读取失败，不是 key 吊销。
+        // 裸抛会让宿主把插件错误当 503 烧账号冷却；给显式 401 + kept 让宿主稍后重试。
+        let a
+        try { a = await getAuth() }
+        catch {
+          return { ...base, fetch: () => errorResponse(401, "sign_in_required", "KeyRuo 凭据暂不可读，请稍后重试", { "x-magpie-sign-in": "kept" }) }
+        }
         if (!tokenOf(a)) {
           // V4：未登录必须显式 401 + X-Magpie-Sign-In: expired + 词表业务码（返回 {} = 宿主拿占位 key 直连上游）
           return { ...base, fetch: () => errorResponse(401, "sign_in_required", "请先登录 KeyRuo", { "x-magpie-sign-in": "expired" }) }
@@ -208,12 +217,22 @@ export const KeyRuoPlugin = async (input, options) => {
       },
 
       async usage(getAuth, _provider, opts = {}) {
-        const a = await getAuth()
+        // A4：凭据读取器临时异常不是 key 吊销，不能让卡片 Promise 裸抛。
+        let a
+        try { a = typeof getAuth === "function" ? await getAuth() : null }
+        catch (error) { return { signIn: "kept", error: String(error?.message ?? "凭据暂不可读"), windows: [] } }
         if (!tokenOf(a)) return { windows: [] }
         const signal = opts?.signal
         const timeoutMs = positiveMs(opts?.timeoutMs, usageTimeoutMs)
         const ctrl = new AbortController()
         const merged = signal ? AbortSignal.any([signal, ctrl.signal]) : ctrl.signal
+        // A4：res.text() 会忽略 fetch signal；取消必须 race reader 并主动 cancel，
+        // 否则 headers 已到、body 永挂时 work 继续占资源，返回值也丢 cancelled 语义。
+        const cancelled = new Promise((_, reject) => {
+          if (signal?.aborted) reject(new Error("usage cancelled"))
+          else signal?.addEventListener("abort", () => reject(new Error("usage cancelled")), { once: true })
+        })
+        cancelled.catch(() => {})
         let timer
         let timedOut = false
         const timeout = new Promise((_, reject) => {
@@ -235,7 +254,39 @@ export const KeyRuoPlugin = async (input, options) => {
             throw error
           }
           // 所有状态码先读 body 一次：200 也可能是错误信封，非 JSON 也要留诊断文本。
-          const raw = await res.text().catch(() => "")
+          // usage 是小型 JSON；1MiB 帽防止错误页/无限正文拖垮卡片，超帽仍保留前缀诊断。
+          let raw = ""
+          let reader
+          let capped = false
+          try {
+            reader = res.body?.getReader()
+            if (reader) {
+              const chunks = []
+              let bytes = 0
+              while (bytes < 1024 * 1024) {
+                const { value, done } = await reader.read()
+                if (done) break
+                if (value?.byteLength) {
+                  const part = value.subarray(0, 1024 * 1024 - bytes)
+                  chunks.push(part)
+                  bytes += part.byteLength
+                }
+              }
+              capped = bytes >= 1024 * 1024
+              const joined = new Uint8Array(bytes)
+              let offset = 0
+              for (const chunk of chunks) { joined.set(chunk, offset); offset += chunk.byteLength }
+              raw = new TextDecoder().decode(joined)
+            } else raw = await res.text()
+          } catch (error) {
+            if (signal?.aborted || merged.aborted) throw error
+            raw = ""
+          } finally {
+            if (reader) {
+              if (capped || signal?.aborted || merged.aborted) { try { await reader.cancel() } catch {} }
+              try { reader.releaseLock() } catch {}
+            }
+          }
           let u
           try { u = JSON.parse(raw) } catch { u = null }
           const envelope = u && typeof u === "object" ? u : { message: raw?.slice(0, 200) }
@@ -249,6 +300,20 @@ export const KeyRuoPlugin = async (input, options) => {
               return { signIn: "kept", error: msg, windows: [] }
             }
             return { signIn: "kept", error: `KeyRuo ${res.status}${msg ? `: ${msg}` : ""}`.slice(0, 240), windows: [] }
+          }
+          // A4：usage 与 relay 对 HTTP 200 失败信封必须同口径。否则 success:false / ok:false /
+          // 字符串 error / 非成功 code 会与 balance 共存，错误被伪装成可用余额卡片。
+          const rawCode = envelope?.code ?? envelope?.error?.code ?? envelope?.error_code
+          const failureCode = typeof rawCode === "number" || typeof rawCode === "string"
+            ? String(rawCode).trim() : ""
+          const failureEnvelope = envelope?.success === false || envelope?.ok === false ||
+            (typeof envelope?.error === "string" && envelope.error.trim() !== "") ||
+            (envelope?.error && typeof envelope.error === "object" &&
+              !!(envelope.error.message || envelope.error.code || envelope.error.type)) ||
+            (failureCode !== "" && !["0", "200", "ok", "success"].includes(failureCode.toLowerCase()))
+          if (failureEnvelope) {
+            if (err.code === "session_expired") return { signIn: "expired", error: msg, windows: [] }
+            return { signIn: "kept", error: msg || "KeyRuo usage 返回失败信封", windows: [] }
           }
           // HTTP 200 业务码也走同一错误层：认证码必须 expired，额度码给 error，模型码不标账号。
           if (err.code === "session_expired") return { signIn: "expired", error: msg, windows: [] }
@@ -286,7 +351,7 @@ export const KeyRuoPlugin = async (input, options) => {
           }
         })()
         try {
-          return await Promise.race([work, timeout])
+          return await Promise.race([work, timeout, cancelled])
         } catch (error) {
           // 超时/网络失败：只给 error，绝不标 expired（否则一次抖动就废掉账号）。
           if (timedOut) return { error: "usage timeout", windows: [] }
@@ -294,6 +359,10 @@ export const KeyRuoPlugin = async (input, options) => {
           return { error: String(error?.message ?? error), windows: [] }
         } finally {
           clearTimeout(timer)
+          // 外层先返回取消/超时也要停止底层 body，不能只让 Promise.race 假装结束。
+          if (signal?.aborted || timedOut) {
+            try { ctrl.abort() } catch {}
+          }
         }
       },
       // 签到（可选）：无公开端点就返回 inactive，别谎报到账

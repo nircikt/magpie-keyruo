@@ -72,9 +72,18 @@ const MODEL_CODES = new Set([
   "unsupported_model",
 ])
 
-const normCode = (value) => {
-  if (value && typeof value === "object") return normCode(value.code ?? value.error ?? "")
-  const s = String(value ?? "").trim().toLowerCase().replace(/[\s.-]+/g, "_")
+// 敌意 JSON 防御：JSON.parse 可产出 {toString:null,valueOf:null} 这类「toString 非函数」
+// 对象，裸 String()/Number() 会抛 TypeError。上游可控字段一律走安全提取，绝不裸崩。
+const safeText = (v) => {
+  if (typeof v === "string") return v
+  if (v == null) return ""
+  try { return String(v) } catch { return "" }
+}
+
+const normCode = (value, depth = 0) => {
+  // depth guard: a hostile deeply-nested code chain must not overflow the stack (RangeError).
+  if (value && typeof value === "object") return depth < 8 ? normCode(value.code ?? value.error ?? "", depth + 1) : ""
+  const s = safeText(value).trim().toLowerCase().replace(/[\s.-]+/g, "_")
   return s.replace(/^error_/, "")
 }
 
@@ -111,7 +120,7 @@ const isRateOnly = (code, msg) => {
   const c = normCode(code)
   // 真额度码 + 限流文案同时出现时按额度算；真限流码优先，除非消息明确说额度耗尽。
   if (isCreditCode(code, msg) && !RATE_CODES.has(c)) return false
-  return RATE_CODES.has(c) || RATE_ONLY_RE.test(c) || (!isCreditCode(code, msg) && /rate[ _-]?limit|too many requests|频率受限|请求过于频繁/i.test(String(msg ?? "")))
+  return RATE_CODES.has(c) || RATE_ONLY_RE.test(c) || (!isCreditCode(code, msg) && /rate[ _-]?limit|too many requests|频率受限|请求过于频繁/i.test(safeText(msg)))
 }
 const isConcurrent = (code) => /^(concurrent|concurrency_limit|concurrent_request_limit_exceeded)$/.test(normCode(code))
 const withRetry = (retryAfter, fallback = 60) => ({ retryAfter: retryAfter ?? fallback })
@@ -123,19 +132,19 @@ const hasAny = (text, words) => words.some((w) => text.includes(w))
 // 精确码 + 少量中文/英文文案兜底；导出给 usage / relay 共用，三处口径一致（AC4）。
 export function isAuthCode(code, msg = "") {
   const c = normCode(code)
-  const m = String(msg ?? "").toLowerCase()
+  const m = safeText(msg).toLowerCase()
   return AUTH_CODES.has(c) || /token已失效|登录已过期|api[_ ]?key[_ ]?(required|invalid|disabled)/i.test(m)
 }
 
 export function isCreditCode(code, msg = "") {
   const c = normCode(code)
-  const m = String(msg ?? "").toLowerCase()
+  const m = safeText(msg).toLowerCase()
   return CREDIT_CODES.has(c) || hasAny(m, ["积分不足", "欠费", "余额不足", "次数用完"])
 }
 
 export function isModelCode(code, msg = "") {
   const c = normCode(code)
-  const m = String(msg ?? "").toLowerCase()
+  const m = safeText(msg).toLowerCase()
   return MODEL_CODES.has(c) || MODEL_ONLY.test(c) || MODEL_ONLY.test(m)
 }
 

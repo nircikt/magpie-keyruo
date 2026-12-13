@@ -8,6 +8,9 @@ import { storedSession, generationOf } from "./panel-store.mjs"
 import { abortError, raceAbort } from "./abort.mjs"
 
 const sha256 = (v) => createHash("sha256").update(String(v ?? "")).digest("hex")
+// A4：与 panel-store 读取层同口径剥 BOM（Windows 记事本/外部工具重写会加）。
+// 否则 BOM 宿主文件挡住已轮换会话采纳、BOM 快照让过期 JWT 账号丢分组 key。
+const readJson = (file) => JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/, ""))
 const ACCT_PREFIX = "keyruo-keys-acct-"
 const LEGACY_RE = /^keyruo-keys-[0-9a-f]{64}\.json$/
 const ACCT_RE = /^keyruo-keys-acct-[0-9a-f]{64}\.json$/
@@ -39,7 +42,7 @@ export function createKeyDirectory({ fetchImpl, timeoutMs, storeDir, log = () =>
     if (storeDir && credential.token) {
       try {
         const hostFile = join(storeDir, "plugin-auth.json")
-        const host = JSON.parse(readFileSync(hostFile, "utf8"))
+        const host = readJson(hostFile)
         const entries = Object.keys(host).filter(k => k === "keyruo" || k.startsWith("keyruo#"))
         activeAccounts = new Set(entries.map(k => sha256(host[k]?.accountId || tokenOf(host[k]) || "")))
         const account = entries.find(k => tokenOf(host[k]) === primary && generationOf(host[k]) === generationOf(auth))
@@ -63,7 +66,7 @@ export function createKeyDirectory({ fetchImpl, timeoutMs, storeDir, log = () =>
     let saved
     if (file) {
       try {
-        const data = JSON.parse(readFileSync(file, "utf8"))
+        const data = readJson(file)
         if (data.identity === identity && Array.isArray(data.keys))
           saved = apiKeyRecords({ metadata: { apiKeys: data.keys } })
       } catch { /* absent/corrupt snapshot never overwrites host credentials */ }
@@ -102,7 +105,7 @@ export function createKeyDirectory({ fetchImpl, timeoutMs, storeDir, log = () =>
             const full = join(storeDir, name)
             if (LEGACY_RE.test(name)) {
               try {
-                const data = JSON.parse(readFileSync(full, "utf8"))
+                const data = readJson(full)
                 if (Array.isArray(data?.keys) && data.keys.some(r => mine.has(r?.key))) rmSync(full, { force: true })
               } catch { /* unreadable legacy file is left for the user */ }
             } else if (activeAccounts && ACCT_RE.test(name)) {

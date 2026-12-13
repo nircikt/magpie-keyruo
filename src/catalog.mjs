@@ -52,12 +52,54 @@ export function createCatalogReader({ fetchImpl, endpoint, parse, log = () => {}
         const baseHeaders = { ...(getHeaders ? getHeaders() : {}) }
         // P-c：无超时的目录 fetch 会让 provider.models 永久阻塞宿主；
         // C3/C5：超时必须真正 abort 底层 fetch，否则第一次请求继续在上游跑
+        // A4：一个总预算覆盖 headers + JSON body。仅 race fetch 会在 headers 已到、
+        // body 永挂时绕过 finally，留下 inflight 和上游 reader；res.json() 同样不接 signal。
+        const deadline = new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            const error = new Error("catalog timeout")
+            try { ctrl.abort(error) } catch {}
+            reject(error)
+          }, CATALOG_TIMEOUT_MS)
+        })
+        deadline.catch(() => {})
         const res = await Promise.race([
           fetchImpl(endpoint, { headers: { ...baseHeaders, authorization: `Bearer ${token}` }, signal: ctrl.signal }),
-          new Promise((_, reject) => { timer = setTimeout(() => { ctrl.abort(new Error("catalog timeout")); reject(new Error("catalog timeout")) }, CATALOG_TIMEOUT_MS) }),
+          deadline,
         ])
-        if (!res.ok) throw new Error(`catalog ${res.status}`)
-        const models = parse(await res.json())
+        if (!res.ok) {
+          try { await Promise.race([res.body?.cancel(), deadline]) } catch {}
+          throw new Error(`catalog ${res.status}`)
+        }
+        // 显式 reader：Response.json 的内部锁让超时后的 body.cancel 无效，必须
+        // 自己释放锁再 cancel；1MiB 帽防无限目录正文。UTF-8 用流式解码保留跨块字符。
+        const reader = res.body?.getReader()
+        let payload
+        if (!reader) payload = await res.json()
+        else {
+          const decoder = new TextDecoder()
+          let text = "", bytes = 0
+          try {
+            while (bytes < 1024 * 1024) {
+              const { value, done } = await Promise.race([reader.read(), deadline])
+              if (done) { text += decoder.decode(); break }
+              if (!value?.byteLength) continue
+              const part = value.subarray(0, 1024 * 1024 - bytes)
+              bytes += part.byteLength
+              text += decoder.decode(part, { stream: true })
+            }
+            payload = JSON.parse(text)
+          } catch (error) {
+            try { ctrl.abort(error) } catch {}
+            throw error
+          } finally {
+            // 先释放自己的 read 锁，再 cancel；否则 WHATWG locked body 的 cancel 必拒绝。
+            try { reader.releaseLock() } catch {}
+            if (bytes >= 1024 * 1024 || ctrl.signal.aborted) {
+              try { await res.body.cancel() } catch {}
+            }
+          }
+        }
+        const models = parse(payload)
         if (!models || Object.keys(models).length === 0) throw new Error("catalog empty")
         cache.set(key, { at: Date.now(), models })
         failures.delete(key)

@@ -164,6 +164,16 @@ try {
       .auth.usage(async () => ({ type: "api", key: "k" }), {}, {})
     check(!!usageOut?.error, "usage 上游挂死 → error 返回（不再永挂）")
 
+    // A4：usage 200 失败信封不得伪装余额卡片（与 relay 同口径）
+    const usageEnv = await (await mkAuth(async () => new Response(JSON.stringify({ success: false, message: "down", balance: 9 }), { status: 200, headers: { "content-type": "application/json" } })))
+      .auth.usage(async () => ({ type: "api", key: "k" }), {}, {})
+    check(!!usageEnv?.error && (usageEnv.windows ?? []).length === 0, "A4 usage 200 success:false → error 且无余额窗口")
+
+    // A4：凭据读取器临时异常 → kept error，不裸抛也不废账号
+    const usageAuthFail = await (await mkAuth(async () => new Response("{}", { status: 200 })))
+      .auth.usage(async () => { throw new Error("reader down") }, {}, {})
+    check(!!usageAuthFail?.error && usageAuthFail.signIn !== "expired", "A4 usage getAuth 异常 → kept error")
+
     // B5：catalog 失败日志不泄原始 token
     const { createCatalogReader } = await import(new URL("catalog.mjs", srcUrl))
     const logs = []

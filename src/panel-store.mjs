@@ -1,7 +1,7 @@
 // 插件独立会话存储：绝不写宿主 plugin-auth.json。
 import { createHash, randomUUID } from "node:crypto"
 import { copyFileSync, existsSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, constants } from "node:fs"
-import { mkdir, rmdir } from "node:fs/promises"
+import { mkdir } from "node:fs/promises"
 import { dirname, join } from "node:path"
 
 const FILE = "keyruo-panel-sessions.json"
@@ -58,18 +58,79 @@ function pause(ms, signal) {
     if (signal?.aborted) stop()
   })
 }
+
+// ---- 陈旧锁回收（AC3）----
+// 崩溃/被杀的持有者会留下锁目录；无回收则所有后续刷新永久 LOCK_TIMEOUT。
+// 判定：owner.ts 超龄（任何合法持有 ≤ 刷新 hop 20s + 同步 fs，远短于 30s），
+// 或 owner.pid 已死且过 mkdir→owner 写入宽限。无 owner 的裸锁按目录 mtime 超龄判。
+// 回收用 rename 原子搬走（两抢者恰一个成功），搬后复读确认仍是判陈旧那份，
+// 被换新锁则原样放回；释放时先读回比对 token 再删，绝不误删新主的锁。
+const LOCK_STALE_MS = 30_000
+const LOCK_PID_GRACE_MS = 2_000
+const pidAlive = (pid) => {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try { process.kill(pid, 0); return true } catch (error) { return error?.code === "EPERM" }
+}
+const readOwner = (lock) => {
+  try {
+    const j = JSON.parse(readFileSync(join(lock, "owner.json"), "utf8"))
+    return j && typeof j === "object" && !Array.isArray(j) ? j : null
+  } catch { return null }
+}
+const lockIsStale = (lock, owner) => {
+  const ts = Number(owner?.ts)
+  const age = Number.isFinite(ts) && ts > 0
+    ? Date.now() - ts
+    : (() => { try { return Date.now() - statSync(lock).mtimeMs } catch { return 0 } })()
+  if (age > LOCK_STALE_MS) return true
+  return !!owner && Number.isInteger(owner.pid) && owner.pid !== process.pid &&
+    age > LOCK_PID_GRACE_MS && !pidAlive(owner.pid)
+}
+
 export async function rotateStoredSession({ hostFile, account, generation, credential, signal, timeoutMs, refresh }) {
   const file = pathOf(hostFile)
   const lock = `${file}.lock`
   const end = Date.now() + timeoutMs
+  const myToken = randomUUID()
   let acquired = false
   try {
     // 配置目录级磁盘互斥；所有账号 RMW 共锁，避免覆盖其他账号。
     while (!acquired) {
       if (signal?.aborted) throw Object.assign(new Error("请求已取消"), { name: "AbortError" })
       if (end - Date.now() < 2_000) throw problem("PANEL_SESSION_LOCK_TIMEOUT")
-      try { await mkdir(lock); acquired = true }
-      catch (error) { if (error.code !== "EEXIST") throw error; await pause(Math.min(40, end - Date.now()), signal) }
+      try {
+        await mkdir(lock)
+        acquired = true
+        try {
+          writeFileSync(join(lock, "owner.json"), JSON.stringify({ pid: process.pid, ts: Date.now(), token: myToken }), "utf8")
+        } catch (error) {
+          // owner 写失败即放弃本次持锁，不留无主锁。
+          acquired = false
+          try { rmSync(lock, { recursive: true, force: true }) } catch { /* 留待超龄回收 */ }
+          throw error
+        }
+        break
+      } catch (error) {
+        if (error.code !== "EEXIST") throw error
+        const owner = readOwner(lock)
+        if (lockIsStale(lock, owner)) {
+          const moved = `${lock}.stale-${randomUUID()}`
+          try { renameSync(lock, moved) } catch (renameError) {
+            if (renameError.code !== "ENOENT") throw renameError
+            await pause(Math.min(40, end - Date.now()), signal)
+            continue
+          }
+          // 搬后复读：确认搬走的仍是判陈旧那份；若已被换新锁则原样放回。
+          const movedOwner = readOwner(moved)
+          if ((movedOwner?.token ?? null) === (owner?.token ?? null)) {
+            try { rmSync(moved, { recursive: true, force: true }) } catch { /* 残留按超龄回收自愈 */ }
+          } else {
+            try { renameSync(moved, lock) } catch { /* 锁位已被新主占用：残留按超龄回收自愈 */ }
+          }
+          continue
+        }
+        await pause(Math.min(40, end - Date.now()), signal)
+      }
     }
     const data = read(file)
     const latest = data.accounts[account]
@@ -85,5 +146,13 @@ export async function rotateStoredSession({ hostFile, account, generation, crede
     return { ...out, persisted: save(file, data) }
   } catch (error) {
     return { ok: false, aborted: error.name === "AbortError", message: error.code ? problem(error.code).message : "插件面板会话存储读取失败", failure: { code: error.code ?? "PANEL_SESSION_STORE_ERROR", error_category: "SERVER", retryable: false, timed_out: error.code === "PANEL_SESSION_LOCK_TIMEOUT" } }
-  } finally { if (acquired) await rmdir(lock).catch(() => {}) }
+  } finally {
+    if (acquired) {
+      // token 比对后才删：锁若已被回收/易主，绝不误删新主的锁。
+      try {
+        const cur = readOwner(lock)
+        if (cur && cur.token === myToken) rmSync(lock, { recursive: true, force: true })
+      } catch { /* 释放失败留待超龄回收 */ }
+    }
+  }
 }

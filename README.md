@@ -23,7 +23,22 @@ KeyRuo（KEY RUO / api.keyruo.com）的 magpie provider 插件：把该站点的
 - 空串/null/false/非数字不参与窗口（不会被 `Number()` 吞成 0）；`unit` 只在字符串时给出
 - `daily_usage` 语义未经实测确认：只给 `aside` 的 display（如「3 次」），不给 `used`
 - 401 + 精确认证码（`API_KEY_REQUIRED` / `INVALID_API_KEY` / `API_KEY_DISABLED`）→ `signIn:"expired"`；401 非认证码只给 error；403/5xx/额度不可读 → `signIn:"kept"`，绝不标 expired
+- 200 失败信封（`success:false` / `ok:false` / 字符串或对象 `error` / 非成功业务码）与 relay 同口径归一为 error，不伪装余额卡片
+- 凭据读取器抛错/宿主取消 → `kept`（取消带 `cancelled:true`），不裸抛、不废账号；body 读取限时限量（1MiB 帽）
 - 超时（默认 15s，可注入）只给 `error`，不标 `expired`
+
+## v0.3.3 更新
+
+- 转发按 MIME essence 分路：`application/json; profile="image/png"` 不再被当二进制、`text/plain; note="text/event-stream"` 不再被当 SSE；敌意 code/message 对象（`toString:null`）安全提取 fail-closed，不再裸崩或吞成成功正文；嵌套 code 深度闸防爆栈。
+- 重新组帧后统一剥离 framing/hop-by-hop 头（content-length/transfer-encoding/connection 等 11 个），入站谎报头不再走私给上下游；TTFB/取消后迟到的响应 body 主动 cancel，上游不再继续计费。
+- usage 200 失败信封与 relay 同口径；getAuth 抛错给 kept error（loader 给 401 kept）；取消 race reader 并主动 cancel；目录 fetch 总预算覆盖 headers+body，超时真正取消悬挂 reader。
+- key 快照/宿主凭据读取剥 UTF-8 BOM，与 panel-store 同口径：BOM 不再让过期 JWT 账号丢分组 key、不再挡住已轮换会话采纳。
+- 模型限额只认正有限数字（NaN/Infinity/负数回退保守静态值）；非 free 的 cost 只保留有限数字字段，敌意形状不炸插件注册；冻结宿主 draft 静默降级。
+- 面板会话陈旧锁回收：owner.json（pid/ts/token）+ 超龄/死 pid 判定，rename 原子搬走 + 复读确认 + token 比对释放，崩溃残留锁不再永久瘫痪刷新。
+- 磁盘路径刷新共享核心不带调用方 signal：取消只脱离等待，已发出的一次性 refresh token 轮换跑完落盘，下次采纳零再刷（锁等待阶段取消仍即时终止）。
+- 脱敏：短码大小写不敏感字面量变体（小写回显不再泄漏）；深度闸只截容器不放行（超深字符串叶子仍脱敏）；上游 `__proto__` 键按自有数据属性写入。
+- 兑换 UI：畸形请求行/越界 status/不可序列化结果不再崩宿主；`submitted:false` 仅由写路径零工具执行次数证明（只读 history 不再误带）；body 读取 15s 限时→408 零执行；持久 claim 存 opaque 账号 id，uncertain 锁跨重载还原、切号清历史；门禁 403 机器码区分 Host/Origin/token 失效；工具源错误文案不再原样回显。
+- 面板信封：敌意 code/message 对象安全提取（MALFORMED_ENVELOPE fail-closed）；`success:"FALSE"` 大小写不敏感拒绝。
 
 ## v0.3.2 更新
 
@@ -97,7 +112,7 @@ magpie provider test keyruo
 ```powershell
 node --test --test-timeout=20000 tests/*.test.mjs
 node scripts/check.mjs
-node scripts/verify-release.mjs . v0.3.2 github:nircikt/magpie-keyruo#<sha>
+node scripts/verify-release.mjs . v0.3.3 github:nircikt/magpie-keyruo#<sha>
 ```
 
 ## 逆向依据

@@ -125,7 +125,12 @@ export async function panelRequest({
   }
 }
 
-const normCode = (v) => String(v ?? "").trim().toUpperCase().replace(/[\s.-]+/g, "_")
+const normCode = (v) => (typeof v === "string" ? v : typeof v === "number" && Number.isFinite(v) ? String(v) : "").trim().toUpperCase().replace(/[\s.-]+/g, "_")
+// Hostile JSON can carry code/message objects whose toString/valueOf are null (JSON.parse can
+// produce them). Never String()/Number() such a value blindly — that throws and crashes the
+// caller. Only strings and finite numbers are meaningful business codes.
+const codeTextOf = (v) => (typeof v === "string" ? v.trim() : typeof v === "number" && Number.isFinite(v) ? String(v) : "")
+const rejectedFlag = (v) => v === false || (typeof v === "string" && v.trim().toLowerCase() === "false")
 const nonEmptyData = (data) => {
   if (!data || typeof data !== "object") return false
   return Array.isArray(data) ? data.length > 0 : Object.keys(data).length > 0
@@ -147,20 +152,21 @@ export function failureOf(result) {
   const message = typeof j.message === "string" ? j.message.trim() : ""
   const retryAfter = result.retryAfter
   const code = j.code
-  const numeric = Number(code)
+  const codeText = codeTextOf(code)
+  const numeric = typeof code === "string" || typeof code === "number" ? Number(code) : NaN
   // 200 信封里的数字业务码（401/403/429/5xx）升格为 http_status，分类按真实错误层级走。
   const status = Number(result.httpStatus) >= 400
     ? Number(result.httpStatus)
     : (Number.isFinite(numeric) && numeric > 0 ? numeric : Number(result.httpStatus))
-  // 显式拒绝优先：success:false / ok:false（含字符串形态）绝不能因为 code 是 undefined 被当成功。
-  if (j.success === false || j.success === "false" || j.ok === false || j.ok === "false") {
-    return { code: reason || String(j.error?.code ?? code ?? "ENVELOPE_REJECTED"), message, httpStatus: status, retryAfter }
+  // 显式拒绝优先：success:false / ok:false（含大小写不敏感字符串形态）绝不能因为 code 是 undefined 被当成功。
+  if (rejectedFlag(j.success) || rejectedFlag(j.ok)) {
+    return { code: reason || codeTextOf(j.error?.code) || codeText || "ENVELOPE_REJECTED", message, httpStatus: status, retryAfter }
   }
   if (reason) return { code: reason, message, httpStatus: status, retryAfter }
   if (code === undefined || code === null || code === "") {
     return { code: "MALFORMED_ENVELOPE", message: message || "面板响应缺少业务码", httpStatus: status, retryAfter }
   }
-  if (code === 0 || code === "0") {
+  if (codeText === "0") {
     if (Number(result.httpStatus) >= 400) {
       return { code: `HTTP_${result.httpStatus}`, message, httpStatus: Number(result.httpStatus), retryAfter }
     }
@@ -169,7 +175,8 @@ export function failureOf(result) {
     }
     return null
   }
-  return { code: String(code), message, httpStatus: status, retryAfter }
+  if (!codeText) return { code: "MALFORMED_ENVELOPE", message: message || "面板响应业务码形状异常", httpStatus: status, retryAfter }
+  return { code: codeText, message, httpStatus: status, retryAfter }
 }
 
 // 分类表：只认精确 reason/code，不做「含 token 就认证失败」这类宽泛正则。
@@ -261,10 +268,11 @@ export function classifyPanelError(failure, { method = "POST" } = {}) {
   const table = CLASSES[code]
   const httpStatus = Number(failure?.httpStatus ?? 0) || null
   const isPost = String(method).toUpperCase() === "POST"
+  const messageText = typeof failure?.message === "string" ? failure.message : ""
   const out = {
     error_category: table?.category ?? "",
     code: code || (httpStatus ? `HTTP_${httpStatus}` : "PANEL_ERROR"),
-    message: String(failure?.message ?? "").slice(0, 500),
+    message: messageText.slice(0, 500),
     http_status: httpStatus,
     retryable: table?.retryable === true,
     hint: table?.hint ?? "",

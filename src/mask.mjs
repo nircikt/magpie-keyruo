@@ -6,6 +6,10 @@
 //      （KR-TEST / KR TEST / KRTEST 都能换掉）；maskCode 只接受字符串，对象绝不 String()。
 //   A3-1 正则替换轮改用函数 replacer：mask 保留的首尾字符可能含 $&/$`/$'，
 //      字符串 replacement 会把它们当替换模式展开（$& = 匹配到的码本身 → 码芯回泄）。
+//   A4-M1 大小写不敏感字面量变体对任何码启用：短码（无分隔符、alnum<8）原先没有任何
+//      变体，服务端小写回显整码原样漏出；分隔符弹性仍只对多段/够长码启用防过度匹配。
+//   A4-M2 深度闸只截容器、绝不原样放行：超深字符串叶子原先绕过脱敏泄漏整码。
+//   A4-M3 上游键写入用 defineProperty：__proto__ 赋值原先改写返回对象原型并静默丢字段。
 
 const STAR = "*"
 const FULL_MASK = STAR.repeat(6)
@@ -26,6 +30,9 @@ const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
 // 仅对够长的码启用「逐字符 + 任意分隔符」，避免短码正则过度匹配。
 function variantsOf(code) {
   const out = new Set()
+  // 大小写不敏感的字面量变体对任何码都启用（短码小写回显同样泄漏）；
+  // 转义后是精确匹配，不会比字面量轮多匹配任何位置。
+  out.add(escapeRe(code))
   const parts = code.split(/[\s._-]+/).filter(Boolean)
   if (parts.length > 1) out.add(parts.map(escapeRe).join("[\\s._-]*"))
   const alnum = code.replace(/[^A-Za-z0-9]/g, "")
@@ -51,13 +58,19 @@ export function scrubCode(value, code) {
 }
 
 // 递归清洗任意 JSON 值里的兑换码（activity/notes/items 共用），只处理字符串叶子。
+// 字符串在任何深度都脱敏（无递归风险）；深度闸只截容器——超深容器可能藏未脱敏
+// 字符串，原样放行即泄漏，一律置 null；循环引用由此终止。标量不含码，原样保留。
 export function scrubValue(value, code, depth = 0) {
-  if (depth > 6) return value
   if (typeof value === "string") return scrubCode(value, code)
+  if (depth > 6) return value && typeof value === "object" ? null : value
   if (Array.isArray(value)) return value.map((v) => scrubValue(v, code, depth + 1))
   if (value && typeof value === "object") {
     const out = {}
-    for (const [k, v] of Object.entries(value)) out[k] = scrubValue(v, code, depth + 1)
+    for (const [k, v] of Object.entries(value)) {
+      // 上游键（含 __proto__/constructor）一律按自有数据属性写入：
+      // 裸赋值 out["__proto__"] 会改写原型并静默丢字段（AF4）。
+      Object.defineProperty(out, k, { value: scrubValue(v, code, depth + 1), enumerable: true, writable: true, configurable: true })
+    }
     return out
   }
   return value

@@ -29,9 +29,15 @@ export const MODEL_DEFS = [
 export function modelEntry(def, { dynamic = false } = {}) {
   const topToolKey = dynamic ? "toolcall" : "tool_call"
   const upstreamId = def.upstreamId ?? def.id
-  // B9：limit 只认数字；模态对象进不来
-  const contextLimit = typeof def.context === "number" ? def.context : 200000
-  const outputLimit = typeof def.output === "number" ? def.output : (def.outputLimit ?? 32000)
+  // B9/A4：limit 必须是正有限数字。typeof NaN/Infinity 也是 number，不能漏进宿主；
+  // 上游负数/非数字/0 不得改变压缩预算，回退已知静态保守值。
+  const positiveLimit = (value, fallback) => Number.isFinite(value) && value > 0 ? value : fallback
+  const contextLimit = positiveLimit(def.context, 200000)
+  const outputLimit = positiveLimit(def.output, positiveLimit(def.outputLimit, 32000))
+  // AE1：非 free 的 cost 只能给有限数字字段；上游畸形对象/字符串不能炸掉整批插件注册。
+  const cost = def.cost && typeof def.cost === "object" && !Array.isArray(def.cost)
+    ? Object.fromEntries(Object.entries(def.cost).filter(([, value]) => Number.isFinite(value)))
+    : undefined
   return {
     id: def.id,
     name: def.name ?? def.id,
@@ -43,7 +49,7 @@ export function modelEntry(def, { dynamic = false } = {}) {
     free: def.free === true,               // 只认厂商声明，不从 rate 反推
     rate: def.rate,
     // B10：契约形状 cost:{input,output,...}；free 给全零对象，非 free 无数据整个省略
-    cost: def.free ? { input: 0, output: 0 } : def.cost,
+    cost: def.free ? { input: 0, output: 0 } : cost,
     capabilities: {
       reasoning: def.reasoning ?? false,
       attachment: def.attachment ?? false,

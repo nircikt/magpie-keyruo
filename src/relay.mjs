@@ -44,6 +44,23 @@ const SUCCESS_CODES = new Set(["0", "200", "ok", "success", "okay"])
 // B14：二进制 content-type 绝不读 body
 const BINARY_CT = /(image|audio|video|octet-stream)/i
 
+// MIME essence：只取 type/subtype，绝不用整串含参数子串匹配——
+// `application/json; profile="image/png"` 不是二进制，`text/plain; note="text/event-stream"` 不是 SSE。
+const mimeEssence = (ct) => String(ct ?? "").split(";")[0].trim().toLowerCase()
+
+// relay 已重新组帧（读 body 重包 / 流式透传 / 请求体重读），入站 framing 与 hop-by-hop
+// 头一律剥离，绝不把谎报的 content-length / transfer-encoding / connection 走私给下游或上游。
+const STRIP_HEADERS = ["content-length", "content-encoding", "transfer-encoding", "connection",
+  "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "upgrade", "host"]
+const stripFraming = (headers) => { for (const k of STRIP_HEADERS) headers.delete(k); return headers }
+
+// 敌意 code 安全归一：JSON.parse 可产出 {toString:null,valueOf:null}，裸 String() 抛 TypeError。
+// 不可强转的 code 一律 fail-closed 当错误码（绝不因抛错被 catch 吞成成功正文）。
+const codeKeyOf = (codeRaw) => {
+  if (codeRaw == null) return null
+  try { return String(codeRaw).toLowerCase() } catch { return "" }
+}
+
 // 限时限量、取消感知的 body 读取（X1）。错误体用小上限+空闲超时；合法 200 正文不设上限
 // 但仍响应取消。超时/取消以抛错传出，由调用方决定 499/诊断兜底；截断时 cancel 上游流。
 async function readText(res, { limit = Infinity, ms = 0, signal } = {}) {
@@ -93,18 +110,16 @@ async function readText(res, { limit = Infinity, ms = 0, signal } = {}) {
 // 调用方用 instanceof Response 区分两种返回。
 async function sniffBusinessError(res, signal, ms) {
   const text = await readText(res, { signal, ms })
-  // U2：读 body 后重建 Response 必须删压缩头——body 已解码，带 gzip/length 头下游解明文失败
+  // U2：读 body 后重建 Response 必须删压缩/framing/hop-by-hop 头——body 已解码，带 gzip/length 头下游解明文失败
   const repack = () => {
-    const headers = new Headers(res.headers)
-    headers.delete("content-encoding")
-    headers.delete("content-length")
-    headers.delete("transfer-encoding")
+    const headers = stripFraming(new Headers(res.headers))
     return new Response(text, { status: res.status, statusText: res.statusText, headers })
   }
   try {
     const payload = JSON.parse(text)
-    const code = payload?.code ?? payload?.error_code ?? payload?.error?.code
-    const codeIsBad = code !== undefined && code !== null && !SUCCESS_CODES.has(String(code).toLowerCase())
+    const codeRaw = payload?.code ?? payload?.error_code ?? payload?.error?.code
+    const codeKey = codeKeyOf(codeRaw)
+    const codeIsBad = codeKey !== null && !SUCCESS_CODES.has(codeKey)
     const errObjIsBad = payload?.error && typeof payload.error === "object" &&
       !!(payload.error.message || payload.error.code)
     // 字符串 error 信封（{"error":"..."}）同样是错误，绝不因不是对象就当成功正文。
@@ -115,8 +130,8 @@ async function sniffBusinessError(res, signal, ms) {
     }
   } catch { /* 不是 JSON：走下面的壳页嗅探 */ }
   // P1-7：上游 200 返回 text/html 壳页（限流页/网关错误页）必须归一 502 + 诊断，绝不假绿透传。
-  const ct = (res.headers.get("content-type") ?? "").toLowerCase()
-  if (ct.includes("text/html") || /^\s*<(?:!doctype\s+html|html\b|head\b|body\b)/i.test(text)) {
+  const essence = mimeEssence(res.headers.get("content-type"))
+  if (essence === "text/html" || /^\s*<(?:!doctype\s+html|html\b|head\b|body\b)/i.test(text)) {
     const snippet = text.replace(/\s+/g, " ").slice(0, 160)
     return new ApiError(502, CODES.upstream, `上游返回 HTML 壳页（非 API 响应）：${snippet || "(空)"}`)
   }
@@ -158,7 +173,8 @@ function sseFrameError(payload, rawStatus = 200) {
   if (errStr) return asApiError(status, { ...payload, message: payload?.message ?? errStr })
   if (isAuthCode(code, msg) || isCreditCode(code, msg) || isModelCode(code, msg))
     return asApiError(status, payload)
-  if (code !== undefined && code !== null && !SUCCESS_CODES.has(String(code).toLowerCase()))
+  const codeKey = codeKeyOf(code)
+  if (codeKey !== null && !SUCCESS_CODES.has(codeKey))
     return asApiError(status, payload)
   if (payload?.success === false || payload?.ok === false) return asApiError(status, payload)
   return null
@@ -299,9 +315,7 @@ async function streamWithWatchdog(res, signal, idleMs = IDLE_TIMEOUT_MS) {
     cancelReader(signal?.reason)
     try { controllerRef.error(abortError()) } catch { /* downstream already closed */ }
   }
-  const headers = new Headers(res.headers)
-  headers.delete("content-length")
-  headers.delete("content-encoding")
+  const headers = stripFraming(new Headers(res.headers))
   headers.set("x-magpie-sse", "1")
   headers.set("access-control-expose-headers", "x-magpie-error, x-magpie-error-code, x-magpie-sse")
   const stream = new ReadableStream({
@@ -351,7 +365,9 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, resolveToken, resolve
   // B1：TTFB 超时与外层取消共用一个 AbortController —— 超时会真正 abort 底层请求，
   // 第一次请求不会继续在上游跑（生成/计费）；abort 信号 promise 参与 race 保证 race 立即结束。
   async function rawFetch(url, init, token) {
-    const headers = new Headers(init?.headers ?? {})
+    // 请求体已被 relay 重读为字符串重新组帧：入站谎报的 content-length / transfer-encoding /
+    // hop-by-hop 头绝不原样转发上游（framing 走私 / 长度不符）。
+    const headers = stripFraming(new Headers(init?.headers ?? {}))
     for (const [k, v] of Object.entries(getHeaders())) headers.set(k, v)
     if (token) headers.set("authorization", `Bearer ${token}`)
     const outer = init?.signal
@@ -364,15 +380,23 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, resolveToken, resolve
       ctrl.signal.addEventListener("abort", () => reject(ctrl.signal.reason ?? new Error("aborted")), { once: true })
       timer = setTimeout(() => ctrl.abort(new Error("upstream TTFB timeout")), ttfbTimeoutMs)
     })
+    let won = false
+    let fetchPromise
     try {
+      fetchPromise = Promise.resolve(fetchImpl(url, { ...init, headers, signal: ctrl.signal }))
       return await Promise.race([
-        fetchImpl(url, { ...init, headers, signal: ctrl.signal }),
+        fetchPromise.then((r) => { won = true; return r }),
         abortPromise,
       ])
     } finally {
       clearTimeout(timer)
       if (outer) outer.removeEventListener("abort", onOuterAbort)
-      // Body consumers own cancellation after headers, including reader.cancel().
+      // 宿主 fetchImpl 会吞 AbortSignal：race 输给超时/取消后，迟到的 Response body 无人消费，
+      // 必须主动 cancel，否则上游继续生成/计费、连接泄漏。成功路径 body 归消费方所有。
+      if (!won && fetchPromise) fetchPromise.then(
+        (late) => { try { Promise.resolve(late?.body?.cancel()).catch(() => {}) } catch { /* no body */ } },
+        () => { /* late fetch rejection already surfaced via the race */ },
+      )
     }
   }
 
@@ -464,11 +488,12 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, resolveToken, resolve
       return errorResponseOf(asApiError(res.status, payload, { retryAfter: retryAfterSeconds(res.headers.get("retry-after")) }))
     }
 
-    // B2：200 按【响应】content-type 分路，不由请求体 stream 标志决定——
+    // B2：200 按【响应】content-type 的 MIME essence 分路，不由请求体 stream 标志决定，
+    //   也不被参数子串骗（profile=image / note=text/event-stream）——
     //   SSE → 流式透传（不读 body）；二进制 → 原样；其余（JSON/text）→ sniff 业务码。
-    const ct = (res.headers.get("content-type") ?? "").toLowerCase()
-    if (ct.includes("text/event-stream")) return await streamWithWatchdog(res, request.signal, idleTimeoutMs)
-    if (BINARY_CT.test(ct)) return res
+    const essence = mimeEssence(res.headers.get("content-type"))
+    if (essence === "text/event-stream") return await streamWithWatchdog(res, request.signal, idleTimeoutMs)
+    if (BINARY_CT.test(essence)) return res
     let out
     try { out = await sniffBusinessError(res, request.signal, idleTimeoutMs) }
     catch (error) {
