@@ -24,9 +24,11 @@ function focusTelegramWindow() {
   const script = [
     '$p=Get-Process Telegram -ErrorAction SilentlyContinue|Where-Object {$_.MainWindowHandle -ne 0}|Select-Object -First 1',
     "if(-not $p){exit 0}",
-    'Add-Type -Namespace Kr -Name W -MemberDefinition \'[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h,int c); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h); [DllImport("user32.dll")] public static extern void keybd_event(byte k,byte s,int f,int e);\'',
+    'Add-Type -Namespace Kr -Name W -MemberDefinition \'[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h,int c); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h); [DllImport("user32.dll")] public static extern void SwitchToThisWindow(IntPtr h,bool alt); [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h); [DllImport("user32.dll")] public static extern void keybd_event(byte k,byte s,int f,int e);\'',
     "[Kr.W]::keybd_event(18,0,0,0);[Kr.W]::keybd_event(18,0,2,0)",
     "[Kr.W]::ShowWindow($p.MainWindowHandle,9)|Out-Null",
+    "[Kr.W]::BringWindowToTop($p.MainWindowHandle)|Out-Null",
+    "[Kr.W]::SwitchToThisWindow($p.MainWindowHandle,$true)",
     "[Kr.W]::SetForegroundWindow($p.MainWindowHandle)|Out-Null",
   ].join(";")
   try {

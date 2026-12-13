@@ -27,6 +27,11 @@ KeyRuo（KEY RUO / api.keyruo.com）的 magpie provider 插件：把该站点的
 - 凭据读取器抛错/宿主取消 → `kept`（取消带 `cancelled:true`），不裸抛、不废账号；body 读取限时限量（1MiB 帽）
 - 超时（默认 15s，可注入）只给 `error`，不标 `expired`
 
+## v0.3.9 更新
+
+- **真机复测发现 0.3.8 的置前无效**：签到深链确实把 Telegram 切到 @keyruobot（窗口标题变化），但焦点仍在 magpie 面板：`SetForegroundWindow` 从非前台进程调用被 Windows 前台锁拒绝。现改为 `ShowWindow(SW_RESTORE)` + `BringWindowToTop` + `SwitchToThisWindow(hwnd, true)`，再兜底 `SetForegroundWindow`；独立复现中该组合可把最小化/后台的 Telegram 切到前台。
+- Windows only；v0.3.7 的回环服务签到、令牌闸、固定目标与手动链接出口保持不变。
+
 ## v0.3.8 更新
 
 - **修复「签到已唤起但 Telegram 窗口没弹出来」**：`tg://resolve?domain=keyruobot` 实际已让 Telegram 切到 @keyruobot 会话（真机窗口标题从 `TelegramDesktop` 变成 `keyruo – (579818)`），但该窗口处于最小化/后台时不会自动到前台。v0.3.8 在唤起深链后 800/2200/5000ms 三次尝试恢复并置前 Telegram 主窗口（Windows 用隐藏 PowerShell 调 `ShowWindow(SW_RESTORE)` + `SetForegroundWindow`），macOS/Linux 保持系统自身行为。
