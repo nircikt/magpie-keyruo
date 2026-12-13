@@ -8,8 +8,13 @@
 
 // SKILL §1 铁律 5：老账号兼容读取 key 优先（auth.key ?? auth.access）。
 // 用 || 而非 ??：空串 key 不得挡住有效 access（rusherai BUG #405 同族）。
+// A5-N4：只认非空字符串 token；数字/对象（{toString:null}）一律回 ""，
+// 绝不把非字符串当 token 返回（下游 `Bearer ${token}` 会 TypeError 崩，或 sha256(number) 崩）。
 export function tokenOf(auth) {
-  return auth?.key || auth?.access || ""
+  const k = auth?.key
+  if (typeof k === "string" && k) return k
+  const a = auth?.access
+  return typeof a === "string" && a ? a : ""
 }
 
 export function normalizeToken(raw) {

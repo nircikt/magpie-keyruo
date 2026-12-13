@@ -1,15 +1,18 @@
 // Provider-panel assembly regression tests. No real credentials, sockets, or upstream calls.
-import { test } from "node:test"
+import { test, after } from "node:test"
 import assert from "node:assert/strict"
 import { readFile, access } from "node:fs/promises"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { Server } from "node:http"
-import { fileURLToPath } from "node:url"
 import { runInNewContext } from "node:vm"
 import { KeyRuoPlugin } from "../index.mjs"
 
 const root = new URL("../", import.meta.url)
 const read = (path) => readFile(new URL(path, root), "utf8")
-const fakeDirectory = fileURLToPath(new URL("fixtures/ui-contract-not-a-real-auth-store/", import.meta.url))
+const fakeDirectory = mkdtempSync(join(tmpdir(), "keyruo-ui-contract-"))
+after(() => rmSync(fakeDirectory, { recursive: true, force: true }))
 const noNetwork = async () => { throw new Error("UI contract test must not contact the network") }
 const options = (extra = {}) => ({
   fetch: noNetwork,

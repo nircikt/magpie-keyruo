@@ -1,6 +1,6 @@
 // Desktop provider-panel transport. No credentials or redemption codes enter options or logs.
 import { createServer } from "node:http"
-import { readFileSync, readdirSync, mkdirSync, openSync, writeFileSync, fsyncSync, closeSync, renameSync, unlinkSync } from "node:fs"
+import { readFileSync, readdirSync, mkdirSync, openSync, writeFileSync, fsyncSync, closeSync, renameSync, unlinkSync, rmdirSync } from "node:fs"
 import { randomBytes, createHash, timingSafeEqual } from "node:crypto"
 import { join, resolve } from "node:path"
 import { createRequire } from "node:module"
@@ -39,12 +39,12 @@ const $=id=>document.getElementById(id);let busy=false, ready=false;const uncert
 const resize=()=>parent.postMessage({magpie:1,method:'size',params:{height:Math.min(560,Math.max(180,Math.ceil(document.body.getBoundingClientRect().height)))}},'*');
 new ResizeObserver(resize).observe(document.body);resize();
 function controls(){const a=$('account').value;$('redeem').disabled=busy||!ready||!a||!$('code').value.trim()||uncertain.has(a);$('lookup').disabled=busy||!ready||!a;$('account').disabled=busy;$('code').disabled=busy;$('reload').disabled=busy;}
-const errorMessage=e=>e.status===403?((e.code==='UI_HOST_REJECTED'||e.code==='UI_ORIGIN_REJECTED')?e.message:'页面已更新，请点击「重新载入」后重新选择账号。'):e.message;
+const errorMessage=e=>e.status===403?((e.code==='UI_HOST_REJECTED'||e.code==='UI_ORIGIN_REJECTED'||(e.code&&e.code!=='UI_TOKEN_STALE'))?e.message:'页面已更新，请点击「重新载入」后重新选择账号。'):e.message;
 $('reload').onclick=()=>{if(!busy)location.reload();};
-async function api(path,body){const r=await fetch(new URL(path,location.href),{method:body?'POST':'GET',headers:{'x-keyruo-ui-token':TOKEN,...(body?{'content-type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})});let out;try{out=await r.json();}catch(e){if(r.ok)throw e;}if(!r.ok)throw Object.assign(new Error(out?.message||'请求失败'),{status:r.status,code:out?.code});return out;}
+async function api(path,body){const r=await fetch(new URL(path,location.href),{method:body?'POST':'GET',headers:{'x-keyruo-ui-token':TOKEN,...(body?{'content-type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})});let out;try{out=await r.json();}catch(e){if(r.ok)throw e;}if(!r.ok)throw Object.assign(new Error(out?.message||'请求失败'),{status:r.status,code:out?.code,submitted:out?.submitted});return out;}
 async function load(){try{const r=await api('api/accounts');$('account').replaceChildren();const first=document.createElement('option');first.value='';first.textContent='请选择目标账号';$('account').append(first);for(const a of r.accounts){const o=document.createElement('option');o.value=a.id;o.textContent=a.label+(a.panel?'':'（请先用面板账号登录）');o.disabled=!a.panel;$('account').append(o);if(a.uncertain)uncertain.add(a.id);}ready=true;$('hint').textContent=r.accounts.length?'':'请先在 KeyRuo 登录方式中选择「面板账号（邮箱+密码）」。';}catch(e){$('status').textContent=errorMessage(e)}controls();resize();}
 $('code').oninput=controls;$('account').onchange=()=>{controls();$('history').textContent='';$('status').textContent=uncertain.has($('account').value)?'这个账号有待核实的提交，请先查看兑换历史。':'';};
-$('redeem').onclick=async()=>{if(busy||$('redeem').disabled)return;const account=$('account').value,code=$('code').value;busy=true;controls();$('status').textContent='正在兑换，请勿重复提交…';try{const r=await api('api/redeem',{account,code});if(r.success){$('code').value='';$('status').textContent=(r.message||'兑换成功')+(r.balance_after!=null?'\\n兑换后余额：'+r.balance_after:'')+(r.balance_delta!=null?'\\n余额变动：'+r.balance_delta:'')+(r.host_refresh==='notified'?'\\n宿主余额卡片已通知刷新':'')+(r.duplicate?'\\n这是之前提交的结果，没有再次兑换。':'');}else{if(r.ambiguous||r.do_not_retry){uncertain.add(account);$('code').value='';}$('status').textContent=(r.message||'兑换未完成')+(r.hint?'\\n'+r.hint:'')+(r.ambiguous?'\\n结果待核实：请点击「兑换历史」，不要重复提交。':'');}}catch(e){if(e.status>=400&&e.status<500){$('status').textContent=errorMessage(e)+'\\n本次兑换未提交，请处理提示后手动操作。';}else{uncertain.add(account);$('code').value='';$('status').textContent=e.message+'\\n提交结果待核实，请先查兑换历史。';}}finally{busy=false;controls();resize()}};
+$('redeem').onclick=async()=>{if(busy||$('redeem').disabled)return;const account=$('account').value,code=$('code').value;busy=true;controls();$('status').textContent='正在兑换，请勿重复提交…';try{const r=await api('api/redeem',{account,code});if(r.success){$('code').value='';$('status').textContent=(r.message||'兑换成功')+(r.balance_after!=null?'\\n兑换后余额：'+r.balance_after:'')+(r.balance_delta!=null?'\\n余额变动：'+r.balance_delta:'')+(r.host_refresh==='notified'?'\\n宿主余额卡片已通知刷新':'')+(r.duplicate?'\\n这是之前提交的结果，没有再次兑换。':'');}else{if(r.ambiguous||r.do_not_retry){uncertain.add(account);$('code').value='';}$('status').textContent=(r.message||'兑换未完成')+(r.hint?'\\n'+r.hint:'')+(r.ambiguous?'\\n结果待核实：请点击「兑换历史」，不要重复提交。':'');}}catch(e){if(e.submitted===false){$('status').textContent=errorMessage(e)+'\\n本次兑换未提交，请处理提示后手动操作。';}else{uncertain.add(account);$('code').value='';$('status').textContent=e.message+'\\n提交结果待核实，请先查兑换历史。';}}finally{busy=false;controls();resize()}};
 $('lookup').onclick=async()=>{if(busy||$('lookup').disabled)return;busy=true;controls();try{const r=await api('api/history',{account:$('account').value});const items=r.items||[];$('history').textContent=r.success?(items.length?items.map(x=>[x.code_masked,x.type==='balance'?'余额':x.type,x.value,x.status==='used'?'已兑换':x.status,x.used_at?String(x.used_at).replace('T',' ').slice(0,16):''].filter(v=>v!==null&&v!==undefined&&v!=='').join(' · ')).join('\\n'):'暂无兑换记录'):(r.message||'查询失败');}catch(e){$('history').textContent=errorMessage(e)}finally{busy=false;controls();resize()}};load();
 </script></body></html>`
 }
@@ -148,7 +148,7 @@ function submissionJournal(storeDir, inMemory) {
       }
       let names
       try { names = readdirSync(directory) } catch { return false }
-      for (const name of names.slice(0, 2000)) {
+      for (const name of names) {
         if (!/^[a-f0-9]{64}\.json$/.test(name)) continue
         try {
           const entry = JSON.parse(readFileSync(join(directory, name), "utf8"))
@@ -160,12 +160,63 @@ function submissionJournal(storeDir, inMemory) {
   }
 }
 
+// Shared by listeners using one store, including after a host reload. A directory mutex
+// serializes damaged-file repair; atomic publication prevents readers seeing partial JSON.
+const fallbackTokens = new Map()
+async function persistentToken(storeDir) {
+  const key = resolve(String(storeDir || "."))
+  if (!fallbackTokens.has(key)) fallbackTokens.set(key, randomBytes(32).toString("hex"))
+  const fallback = fallbackTokens.get(key)
+  if (!storeDir) return fallback
+  const path = join(storeDir, "keyruo-ui-token.json"), lock = path + ".lock"
+  const read = () => {
+    try { const value = JSON.parse(readFileSync(path, "utf8")); return typeof value?.token === "string" && /^[a-f0-9]{64}$/.test(value.token) ? value.token : null } catch { return null }
+  }
+  // A committed valid token never needs the repair mutex.
+  const existing = read()
+  if (existing) return existing
+  let locked = false, temporary, fd
+  try {
+    mkdirSync(storeDir, { recursive: true })
+    for (let attempt = 0; attempt < 100; attempt++) {
+      try { mkdirSync(lock); locked = true; break }
+      catch (error) {
+        if (error.code !== "EEXIST") throw error
+        const winner = read()
+        if (winner) return winner
+        await new Promise(resolve => setTimeout(resolve, 10))
+      }
+    }
+    if (!locked) return fallback
+    const winner = read()
+    if (winner) return winner
+    const token = randomBytes(32).toString("hex")
+    const payload = JSON.stringify({ token })
+    try {
+      fd = openSync(path, "wx", 0o600)
+      writeFileSync(fd, payload); fsyncSync(fd); closeSync(fd); fd = undefined
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error
+      temporary = path + "." + randomBytes(12).toString("hex") + ".tmp"
+      fd = openSync(temporary, "wx", 0o600)
+      writeFileSync(fd, payload); fsyncSync(fd); closeSync(fd); fd = undefined
+      renameSync(temporary, path)
+    }
+    return token
+  } catch { return fallback }
+  finally {
+    if (fd !== undefined) try { closeSync(fd) } catch {}
+    if (temporary) try { unlinkSync(temporary) } catch {}
+    if (locked) try { rmdirSync(lock) } catch {}
+  }
+}
+
 // tools: the existing createKeyRuoTools() result. readStore without storeDir is an in-memory test seam.
 export async function startRedeemUI({ port = 3499, tools, storeDir, readStore, version = VERSION, gatewayPort = 3425, refreshHost, followerIntervalMs = 1000, bodyTimeoutMs = 15000 } = {}) {
   const requestedPort = port === 0 ? 0 : uiPortOf(port)
   if (!tools?.redeem_code?.execute || !tools?.redeem_history?.execute) throw new Error("KeyRuo UI 缺少兑换工具")
   const storeIdentity = createHash("sha256").update(resolve(String(storeDir || ".")).toLowerCase()).digest("hex")
-  const token = randomBytes(32).toString("hex")
+  const token = await persistentToken(storeDir)
   const pending = new Set()
   const journal = submissionJournal(storeDir, !!readStore && !storeDir)
   const bodyTimeout = Number.isFinite(bodyTimeoutMs) && bodyTimeoutMs > 0 ? Math.min(60000, Math.max(1, bodyTimeoutMs)) : 15000
@@ -217,7 +268,7 @@ export async function startRedeemUI({ port = 3499, tools, storeDir, readStore, v
       path = url.pathname
       if (path === "/health" && req.method === "GET") return reply(200, { service: MARKER, version, storeIdentity })
       if (path === "/" && req.method === "GET") {
-        res.writeHead(200, { ...headers, "content-type": "text/html; charset=utf-8", "content-security-policy": CSP })
+        res.writeHead(200, { ...headers, "content-type": "text/html; charset=utf-8", "content-security-policy": CSP.replace("connect-src http://127.0.0.1:* http://localhost:*", `connect-src http://127.0.0.1:${actualPort} http://localhost:${actualPort}`) })
         return res.end(page(token))
       }
       if (!path.startsWith("/api/")) return reply(404, { message: "入口不存在" })

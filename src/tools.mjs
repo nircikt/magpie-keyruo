@@ -29,7 +29,7 @@ import { maskCode, scrubCode, scrubValue } from "./mask.mjs"
 import {
   HISTORY_PAGE_SIZE_MAX, MAX_CODE_LENGTH, PANEL_TIMEOUT_MS, PANEL_UA,
   classifyPanelError, fetchMe, fetchRedeemHistory, redeemOnce, refreshPanelSession,
-  failureOf,
+  failureOf, numOrNull, positiveMs,
 } from "./panel.mjs"
 
 const DEADLINE_MS = 45_000
@@ -237,12 +237,10 @@ const maskItem = (item) => {
   }
 }
 
-// limit 只接受数字/数字字符串；null、""、空白都回默认 10（绝不吞成 0 再夹成 1）。
+// limit 只接受数字/数字字符串；null、""、空白、bool、敌意对象都回默认 10（绝不吞成 0 再夹成 1，A5-N3）。
 function limitOf(raw) {
-  if (raw === null || raw === undefined) return DEFAULT_HISTORY_LIMIT
-  if (typeof raw === "string" && raw.trim() === "") return DEFAULT_HISTORY_LIMIT
-  const n = Number(raw)
-  if (!Number.isFinite(n)) return DEFAULT_HISTORY_LIMIT
+  const n = numOrNull(raw)
+  if (n === null) return DEFAULT_HISTORY_LIMIT
   return Math.min(HISTORY_PAGE_SIZE_MAX, Math.max(1, Math.floor(n)))
 }
 
@@ -254,8 +252,9 @@ export function createKeyRuoTools({
   readStore = undefined,
   writeStore = undefined,
 } = {}) {
-  const hopCapMs = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 ? Math.floor(Number(timeoutMs)) : PANEL_TIMEOUT_MS
-  const budgetMs = Number.isFinite(Number(deadlineMs)) && Number(deadlineMs) > 0 ? Math.floor(Number(deadlineMs)) : DEADLINE_MS
+  // 敌意选项对象（{toString:null}）绝不裸 Number()：统一 positiveMs（A5-N1，与 panel/index 同口径）。
+  const hopCapMs = Math.floor(positiveMs(timeoutMs, PANEL_TIMEOUT_MS))
+  const budgetMs = Math.floor(positiveMs(deadlineMs, DEADLINE_MS))
   const loadStore = (ctx) => {
     if (typeof readStore === "function") return { ok: true, exists: true, store: readStore() ?? {}, file: "" }
     const dir = storeDir ?? storeDirOf(ctx?.directory)

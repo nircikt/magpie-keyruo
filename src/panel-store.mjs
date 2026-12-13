@@ -59,14 +59,16 @@ function pause(ms, signal) {
   })
 }
 
-// ---- 陈旧锁回收（AC3）----
+// ---- 陈旧锁回收（AC3 + A5-S1/S2）----
 // 崩溃/被杀的持有者会留下锁目录；无回收则所有后续刷新永久 LOCK_TIMEOUT。
-// 判定：owner.ts 超龄（任何合法持有 ≤ 刷新 hop 20s + 同步 fs，远短于 30s），
+// 判定：owner.ts 超龄（阈值 ≥ 持有者声明的租约 leaseMs，慢刷新持有者不被误回收），
 // 或 owner.pid 已死且过 mkdir→owner 写入宽限。无 owner 的裸锁按目录 mtime 超龄判。
+// 时钟回拨/未来 ts 致 age<0 不可信：超龄闸跳过，死 pid 宽限退回 mtime，仍不可信视为已过宽限。
 // 回收用 rename 原子搬走（两抢者恰一个成功），搬后复读确认仍是判陈旧那份，
 // 被换新锁则原样放回；释放时先读回比对 token 再删，绝不误删新主的锁。
 const LOCK_STALE_MS = 30_000
 const LOCK_PID_GRACE_MS = 2_000
+const LOCK_LEASE_CAP_MS = 120_000
 const pidAlive = (pid) => {
   if (!Number.isInteger(pid) || pid <= 0) return false
   try { process.kill(pid, 0); return true } catch (error) { return error?.code === "EPERM" }
@@ -78,13 +80,22 @@ const readOwner = (lock) => {
   } catch { return null }
 }
 const lockIsStale = (lock, owner) => {
+  const now = Date.now()
   const ts = Number(owner?.ts)
-  const age = Number.isFinite(ts) && ts > 0
-    ? Date.now() - ts
-    : (() => { try { return Date.now() - statSync(lock).mtimeMs } catch { return 0 } })()
-  if (age > LOCK_STALE_MS) return true
-  return !!owner && Number.isInteger(owner.pid) && owner.pid !== process.pid &&
-    age > LOCK_PID_GRACE_MS && !pidAlive(owner.pid)
+  const mtimeAge = () => { try { return now - statSync(lock).mtimeMs } catch { return null } }
+  let age = Number.isFinite(ts) && ts > 0 ? now - ts : mtimeAge()
+  if (age === null) age = 0
+  // 持有者租约（本次 timeoutMs）：超龄阈值须 ≥ 租约，否则慢持有者（刷新 hop 可 > 30s）被误回收 → 双写丢更新。
+  const lease = Number(owner?.leaseMs)
+  const staleMs = Math.max(LOCK_STALE_MS, Number.isFinite(lease) && lease > 0 ? Math.min(lease, LOCK_LEASE_CAP_MS) : 0)
+  if (age > staleMs) return true
+  // 死 pid 回收：宽限计龄。age<0（时钟回拨/未来 ts）不可信 → 退回目录 mtime；仍不可信视为已过宽限，
+  // 否则死主 + 未来 ts 会令锁永久瘫痪（age 恒负，永不超龄也永不满足宽限）。
+  const deadPid = !!owner && Number.isInteger(owner.pid) && owner.pid !== process.pid
+  if (!deadPid) return false
+  let graceAge = age
+  if (graceAge < 0) { const m = mtimeAge(); graceAge = (m === null || m < 0) ? LOCK_PID_GRACE_MS + 1 : m }
+  return graceAge > LOCK_PID_GRACE_MS && !pidAlive(owner.pid)
 }
 
 export async function rotateStoredSession({ hostFile, account, generation, credential, signal, timeoutMs, refresh }) {
@@ -102,7 +113,9 @@ export async function rotateStoredSession({ hostFile, account, generation, crede
         await mkdir(lock)
         acquired = true
         try {
-          writeFileSync(join(lock, "owner.json"), JSON.stringify({ pid: process.pid, ts: Date.now(), token: myToken }), "utf8")
+          // leaseMs 记录本次持锁预算：回收方据此把超龄阈值抬到 ≥ 租约，慢刷新持有者不被误回收（A5-S1）。
+          const leaseMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.min(timeoutMs, LOCK_LEASE_CAP_MS) : LOCK_STALE_MS
+          writeFileSync(join(lock, "owner.json"), JSON.stringify({ pid: process.pid, ts: Date.now(), token: myToken, leaseMs }), "utf8")
         } catch (error) {
           // owner 写失败即放弃本次持锁，不留无主锁。
           acquired = false

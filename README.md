@@ -27,6 +27,16 @@ KeyRuo（KEY RUO / api.keyruo.com）的 magpie provider 插件：把该站点的
 - 凭据读取器抛错/宿主取消 → `kept`（取消带 `cancelled:true`），不裸抛、不废账号；body 读取限时限量（1MiB 帽）
 - 超时（默认 15s，可注入）只给 `error`，不标 `expired`
 
+## v0.3.4 更新
+
+- **持久门禁令牌（陷阱 #533 落地）**：UI 令牌持久化到配置目录 `keyruo-ui-token.json`（wx 首写者赢 + fsync；损坏文件在目录互斥锁内临时文件 rename 原子替换；目录不可写退化进程内令牌；有效令牌快路径不抢锁）。热接管/宿主重载后**已打开的旧页无需重新载入即可继续兑换**；仅令牌文件被替换或配置目录改变时才返回 `UI_TOKEN_STALE` 提示重载。令牌必须是真实字符串（`{"token":["64hex"]}` 这类类型混淆一律 403）。
+- 页面 CSP `connect-src` 从通配端口收紧为**精确端口白名单**（`127.0.0.1:<port>` 与 `localhost:<port>`）。
+- 兑换页错误分流：带业务 code 的 403 保留上游文案，不再误报「页面已更新」；`submitted:false` 明确提示未提交；结果未知先查历史。uncertain 扫描覆盖全部未决 claim。
+- 转发层：`redirect:"manual"`，上游 3xx 归一 502 `upstream_error`（带 location 诊断），Bearer 不再随重定向跨源；请求体与 200 重包**字节保真**（0xFF/gbk/BOM 逐位相等，无损往返才走字符串组帧）；`{error:{}}`/`{error:{type}}` 空错误对象一律按错误信封 fail-closed；200/SSE 数字业务码（401/500，含字符串 "401"）升格真实状态，非 HTTP 数字夹 502。
+- 面板会话锁：owner.json 记录 `leaseMs`，陈旧阈值 `max(30s, 租约)`——慢刷新持有者不再被误回收双刷；时钟回拨/未来 ts 的负 age 宽限退回目录 mtime，死 pid 锁不再永久瘫痪。
+- `panelRequest` 响应体读取限时（随取消终止）+ 无 reader 回退限量截断 + 未读完一律 cancel；敌意 `timeoutMs/deadlineMs/httpStatus/retryAfter/limit`（`toString:null` 对象、bool）统一安全数值闸 fail-closed 回退默认，不再裸崩；`tokenOf` 只认非空字符串。
+- 装配面：敌意 `usageTimeoutMs/panelTimeoutMs` 选项安全数值闸（0/敌意→默认），插件注册不再被单个坏选项炸掉。
+
 ## v0.3.3 更新
 
 - 转发按 MIME essence 分路：`application/json; profile="image/png"` 不再被当二进制、`text/plain; note="text/event-stream"` 不再被当 SSE；敌意 code/message 对象（`toString:null`）安全提取 fail-closed，不再裸崩或吞成成功正文；嵌套 code 深度闸防爆栈。
@@ -76,7 +86,7 @@ KeyRuo（KEY RUO / api.keyruo.com）的 magpie provider 插件：把该站点的
 - 页面过期时点击「重新载入」；不会自动重提兑换请求。提交结果未知时先查询历史。
 - 仅监听本机 `127.0.0.1:3499`，桌面 iframe 使用 `http://localhost:3499/`。可通过插件选项 `uiPort` 调整端口，`ui:false` 关闭页面服务。
 - 宿主 GUI 的 provider context 为 `keyruo-plugin`；凭据的 provider id 仍是 `keyruo`。面板只注册到本插件的供应商设置中。
-- 旧插件宿主退出后，新实例自动接管同版本、同配置目录的监听端口，无需重启 magpie。
+- 旧插件宿主退出后，新实例自动接管同版本、同配置目录的监听端口，无需重启 magpie。门禁令牌持久化在配置目录（v0.3.4 起），接管后已打开的旧页令牌仍有效，无需重新载入。
 - 提交前在插件自有 `keyruo-ui-submissions/` 中原子记录账号/代码组合的 SHA-256 指纹。记录不含原码、凭据或上游文案；成功与待核实记录跨热重载保留，不按时间自动解锁。明确失败才释放；普通历史查询不会解除待核实提交的防重保护。
 
 ## 兑换码工具（同包 tool）
@@ -112,7 +122,7 @@ magpie provider test keyruo
 ```powershell
 node --test --test-timeout=20000 tests/*.test.mjs
 node scripts/check.mjs
-node scripts/verify-release.mjs . v0.3.3 github:nircikt/magpie-keyruo#<sha>
+node scripts/verify-release.mjs . v0.3.4 github:nircikt/magpie-keyruo#<sha>
 ```
 
 ## 逆向依据

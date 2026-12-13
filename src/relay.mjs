@@ -26,8 +26,16 @@ const readTtfbMs = () => {
 }
 export const DEFAULT_TTFB_TIMEOUT_MS = readTtfbMs()
 // createRelay({ ttfbMs }) 可注入：测试用短值（>=1ms），生产传 0/负/NaN 仍回退默认。
+// 敌意选项防御：ttfbMs/idleMs 来自宿主插件选项 JSON，可能是 {toString:null,valueOf:null}
+// 这类裸 Number() 抛 TypeError 的对象——createRelay 抛 = 整个插件注册失败。
+// 只认 number/数字字符串，其余 fail-closed 回退默认，绝不对敌意对象调 Number()。
+const safeNumber = (v) => {
+  if (typeof v === "number") return v
+  if (typeof v === "string") return Number(v)
+  return NaN
+}
 const normTtfb = (v) => {
-  const n = Number(v)
+  const n = safeNumber(v)
   return Number.isFinite(n) && n >= 1 ? Math.min(300_000, Math.floor(n)) : DEFAULT_TTFB_TIMEOUT_MS
 }
 const IDLE_TIMEOUT_MS = 120_000           // body 两帧真实
@@ -61,9 +69,31 @@ const codeKeyOf = (codeRaw) => {
   try { return String(codeRaw).toLowerCase() } catch { return "" }
 }
 
+// 200 信封数字业务码升格 http_status（与 panel.failureOf 同口径）：只认 number/数字字符串，
+// 敌意对象绝不裸 Number()。非 HTTP 区间的数字交由 errorResponse 夹到 502，绝不产出荒谬状态。
+const numericStatusOf = (codeRaw) => {
+  if (typeof codeRaw !== "number" && typeof codeRaw !== "string") return null
+  const n = Number(codeRaw)
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : null
+}
+const envelopeStatus = (payload, codeRaw, fallback) => {
+  const st = payload?.status
+  if (Number.isInteger(st) && st >= 400 && st < 600) return st
+  const n = numericStatusOf(codeRaw)
+  return n !== null ? n : fallback
+}
+// 请求体原字节转发时，model 提取用的解码器（非法 UTF-8 替换/BOM 剥离只影响提取，不影响出站字节）。
+const BODY_DEC = new TextDecoder()
+const BODY_ENC = new TextEncoder()
+const bytesEqual = (a, b) => {
+  if (a.byteLength !== b.byteLength) return false
+  for (let i = 0; i < a.byteLength; i++) if (a[i] !== b[i]) return false
+  return true
+}
+
 // 限时限量、取消感知的 body 读取（X1）。错误体用小上限+空闲超时；合法 200 正文不设上限
 // 但仍响应取消。超时/取消以抛错传出，由调用方决定 499/诊断兜底；截断时 cancel 上游流。
-async function readText(res, { limit = Infinity, ms = 0, signal } = {}) {
+async function readText(res, { limit = Infinity, ms = 0, signal, sink } = {}) {
   if (signal?.aborted) throw abortError()
   const body = res?.body
   if (!body || typeof body.getReader !== "function") return await res.text()
@@ -92,7 +122,9 @@ async function readText(res, { limit = Infinity, ms = 0, signal } = {}) {
       if (done) { completed = true; break }
       const buf = value instanceof Uint8Array ? value : new Uint8Array(value)
       const take = Math.min(buf.byteLength, limit - size)
-      text += decoder.decode(buf.subarray(0, take), { stream: true })
+      const piece = buf.subarray(0, take)
+      if (sink) sink.push(piece.slice())
+      text += decoder.decode(piece, { stream: true })
       size += take
       if (size >= limit) break
     }
@@ -109,24 +141,32 @@ async function readText(res, { limit = Infinity, ms = 0, signal } = {}) {
 // 有错返回 ApiError，无错/非 JSON 重包 Response 原样返回（内容与头都不丢）。
 // 调用方用 instanceof Response 区分两种返回。
 async function sniffBusinessError(res, signal, ms) {
-  const text = await readText(res, { signal, ms })
+  const raw = []
+  const text = await readText(res, { signal, ms, sink: raw })
   // U2：读 body 后重建 Response 必须删压缩/framing/hop-by-hop 头——body 已解码，带 gzip/length 头下游解明文失败
+  // 字节保真：重包用原始字节（非法 UTF-8/BOM 不漂移），text 只用于业务码解析与壳页嗅探。
   const repack = () => {
     const headers = stripFraming(new Headers(res.headers))
-    return new Response(text, { status: res.status, statusText: res.statusText, headers })
+    let body = text
+    if (raw.length) {
+      let n = 0; for (const b of raw) n += b.byteLength
+      const merged = new Uint8Array(n); let o = 0
+      for (const b of raw) { merged.set(b, o); o += b.byteLength }
+      body = merged
+    }
+    return new Response(body, { status: res.status, statusText: res.statusText, headers })
   }
   try {
     const payload = JSON.parse(text)
     const codeRaw = payload?.code ?? payload?.error_code ?? payload?.error?.code
     const codeKey = codeKeyOf(codeRaw)
     const codeIsBad = codeKey !== null && !SUCCESS_CODES.has(codeKey)
-    const errObjIsBad = payload?.error && typeof payload.error === "object" &&
-      !!(payload.error.message || payload.error.code)
+    const errObjIsBad = payload?.error != null && typeof payload.error === "object"
     // 字符串 error 信封（{"error":"..."}）同样是错误，绝不因不是对象就当成功正文。
     const errStrIsBad = typeof payload?.error === "string" && payload.error.trim() !== ""
     if (codeIsBad || errObjIsBad || errStrIsBad || payload?.success === false || payload?.ok === false) {
       const body = errStrIsBad && payload?.message === undefined ? { ...payload, message: payload.error } : payload
-      return asApiError(502, body, { retryAfter: retryAfterSeconds(res.headers.get("retry-after")) })
+      return asApiError(envelopeStatus(payload, codeRaw, 502), body, { retryAfter: retryAfterSeconds(res.headers.get("retry-after")) })
     }
   } catch { /* 不是 JSON：走下面的壳页嗅探 */ }
   // P1-7：上游 200 返回 text/html 壳页（限流页/网关错误页）必须归一 502 + 诊断，绝不假绿透传。
@@ -163,12 +203,12 @@ function sseFrameError(payload, rawStatus = 200) {
   // 字符串 error（{"error":"..."}）与对象 error 同口径：参与认证/额度判定与归一。
   const errStr = typeof payload?.error === "string" ? payload.error.trim() : ""
   const msg = payload?.message ?? (errStr || payload?.error?.message) ?? payload?.error_msg
-  let status = Number.isInteger(payload?.status) ? payload.status : rawStatus
+  let status = envelopeStatus(payload, code, rawStatus)
   if (isAuthCode(code, msg)) status = 401
   else if (isCreditCode(code, msg)) status = 402
   else if (status < 400) status = 502
-  if (payload?.error && typeof payload.error === "object" &&
-      (payload.error.message || payload.error.code || payload.error.type))
+// 空 error 对象/仅 type 的 error 对象同样归一为错误（与 sniff 同口径，fail-closed）。
+  if (payload?.error != null && typeof payload.error === "object")
     return asApiError(status, payload)
   if (errStr) return asApiError(status, { ...payload, message: payload?.message ?? errStr })
   if (isAuthCode(code, msg) || isCreditCode(code, msg) || isModelCode(code, msg))
@@ -361,7 +401,8 @@ async function streamWithWatchdog(res, signal, idleMs = IDLE_TIMEOUT_MS) {
 }
 export function createRelay({ fetchImpl, getAuth, tokenOf, resolveToken, resolveModels, getHeaders = () => ({}), ttfbMs = DEFAULT_TTFB_TIMEOUT_MS, idleMs = IDLE_TIMEOUT_MS }) {
   const ttfbTimeoutMs = normTtfb(ttfbMs)
-  const idleTimeoutMs = Number.isFinite(Number(idleMs)) && Number(idleMs) >= 1 ? Math.min(2_147_483_647, Math.floor(Number(idleMs))) : IDLE_TIMEOUT_MS
+  const idleN = safeNumber(idleMs)
+  const idleTimeoutMs = Number.isFinite(idleN) && idleN >= 1 ? Math.min(2_147_483_647, Math.floor(idleN)) : IDLE_TIMEOUT_MS
   // B1：TTFB 超时与外层取消共用一个 AbortController —— 超时会真正 abort 底层请求，
   // 第一次请求不会继续在上游跑（生成/计费）；abort 信号 promise 参与 race 保证 race 立即结束。
   async function rawFetch(url, init, token) {
@@ -383,7 +424,7 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, resolveToken, resolve
     let won = false
     let fetchPromise
     try {
-      fetchPromise = Promise.resolve(fetchImpl(url, { ...init, headers, signal: ctrl.signal }))
+      fetchPromise = Promise.resolve(fetchImpl(url, { ...init, headers, signal: ctrl.signal, redirect: "manual" }))
       return await Promise.race([
         fetchPromise.then((r) => { won = true; return r }),
         abortPromise,
@@ -422,8 +463,16 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, resolveToken, resolve
       if (request.signal.aborted) return errorResponse(499, CODES.requestCancelled, "请求已取消")
       return Response.json({ object: "list", data: Object.entries(models).map(([id, m]) => ({ id, object: "model", display_name: m.name })) })
     }
-    const body = method === "GET" || method === "HEAD" ? undefined : await request.text()
-    const model = modelOfBody(body)
+    const bodyBytes = method === "GET" || method === "HEAD" ? undefined : new Uint8Array(await request.arrayBuffer())
+    // 字节保真：text() 会把非法 UTF-8 替换成 U+FFFD、剥 BOM、按 UTF-8 误解 charset。
+    // 仅当文本能无损往返原字节时才用字符串组帧（兼容既有上游字符串契约）；否则原字节转发，绝不漂移。
+    let bodyOut = bodyBytes
+    let bodyText
+    if (bodyBytes !== undefined) {
+      bodyText = BODY_DEC.decode(bodyBytes)
+      bodyOut = bytesEqual(BODY_ENC.encode(bodyText), bodyBytes) ? bodyText : bodyBytes
+    }
+    const model = modelOfBody(bodyText)
     // D6：补全类端点缺 model 是客户端请求错误（400），不是「没有可用专线 key」（404）。
     // 只在按模型路由的 relay（生产 loader 恒有 resolveToken）上把关；纯透传 relay 交上游判。
     if (resolveToken && method !== "GET" && method !== "HEAD" && !path.endsWith("/models") &&
@@ -437,7 +486,7 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, resolveToken, resolve
     }
     if (request.signal.aborted) return errorResponse(499, CODES.requestCancelled, "请求已取消")
     if (!token) return errorResponse(404, CODES.modelUnavailable, "当前账号没有该模型的可用专线 key")
-    const outbound = { method, headers: request.headers, body, signal: request.signal }
+    const outbound = { method, headers: request.headers, body: bodyOut, signal: request.signal }
 
     let res
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -460,6 +509,13 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, resolveToken, resolve
       }
     }
     if (!res) return errorResponseOf(asApiError(502, {}))
+
+    // redirect:"manual" 后上游 3xx 不再被跟随（防 Bearer 跨源泄漏 / SSRF）；归一为上游错误。
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers?.get?.("location") ?? ""
+      const diag = loc ? ` -> ${String(loc).slice(0, 200)}` : ""
+      return errorResponse(502, CODES.upstream, `上游重定向 ${res.status}（已拦截，不跟随）${diag}`)
+    }
 
     if (path.endsWith("/models")) {
       if (!res.ok) {

@@ -43,7 +43,9 @@ test("panel inherits native typography, compact height, and hides empty output",
 test("page policy and account list never expose credentials", async t => {
   const f = await fixture(t)
   assert.match(f.response.headers.get("content-security-policy"), /frame-ancestors wails:/)
-  assert.match(f.response.headers.get("content-security-policy"), /connect-src http:\/\/127\.0\.0\.1:\*/)
+  const csp = f.response.headers.get("content-security-policy")
+  assert.match(csp, new RegExp("connect-src http://127\\.0\\.0\\.1:" + f.svc.port + " http://localhost:" + f.svc.port))
+  assert.doesNotMatch(csp, /connect-src http:\/\/127\.0\.0\.1:\*/)
   assert.equal(f.response.headers.get("access-control-allow-origin"), null)
   const r = await f.api("accounts"), raw = await r.text()
   assert.equal(r.headers.get("access-control-allow-origin"), "null")
@@ -72,7 +74,7 @@ test("page exposes manual reload and treats local 4xx as unsubmitted without unc
     const page = await runPage(f.html, async (url) => {
       if (url.pathname === "/api/accounts") return Response.json({ accounts: [{ id: ID("keyruo#a"), panel: true }] })
       submits++
-      return Response.json({ message: "页面已过期" }, { status })
+      return Response.json({ message: "页面已过期", submitted: false }, { status })
     })
     page.select()
     await page.elements.redeem.onclick()
@@ -171,7 +173,7 @@ test("durable submission claims survive takeover and never expire", async t => {
     let html
     await waitFor(async () => {
       html = await fetch(f.base).then(r => r.text()).catch(() => "")
-      return html.includes("const TOKEN=") && html !== f.html
+      return html.includes("const TOKEN=")
     }, "follower did not take over durable journal")
     const token = /const TOKEN="([0-9a-f]+)"/.exec(html)[1]
     const response = await fetch(`${f.base}/api/redeem`, { method: "POST", headers: { origin: "null", "x-keyruo-ui-token": token, "content-type": "application/json" }, body: JSON.stringify(args) }).then(r => r.json())
@@ -318,14 +320,14 @@ test("follower takes over after the old service closes", async t => {
   let html
   await waitFor(async () => {
     html = await fetch(f.base).then(r => r.text()).catch(() => "")
-    return html.includes("const TOKEN=") && html !== f.html
+    return html.includes("const TOKEN=")
   }, "follower did not bind after the old service closed")
   const token = /const TOKEN="([0-9a-f]+)"/.exec(html)[1]
   const accounts = await fetch(`${f.base}/api/accounts`, { headers: { origin: "null", "x-keyruo-ui-token": token } }).then(r => r.json())
   assert.equal(accounts.accounts.length, 2)
 })
 
-test("a real follower takeover leaves the old page unsubmitted and reloadable", async t => {
+test("persistent token lets the old page keep working after takeover", async t => {
   const f = await fixture(t)
   let executions = 0
   const follower = await follow(f.svc.port, { tools: { ...followerTools, redeem_code: { execute: async () => { executions++; return { success: true } } } } })
@@ -335,19 +337,16 @@ test("a real follower takeover leaves the old page unsubmitted and reloadable", 
   await f.svc.close()
   await waitFor(async () => {
     const html = await fetch(f.base).then(r => r.text()).catch(() => "")
-    return html.includes("const TOKEN=") && html !== f.html
-  }, "follower did not take over for stale-page test")
+    return html.includes("const TOKEN=")
+  }, "follower did not take over for persistent-token test")
+  // A5/#533：持久令牌随同一存储目录沿用，接管后旧页令牌仍有效——无需手动重载即可继续兑换。
   await page.elements.redeem.onclick()
-  assert.equal(executions, 0, "stale token must not execute redemption")
-  assert.match(page.elements.status.textContent, /页面已更新.*重新载入/)
-  assert.match(page.elements.status.textContent, /未提交/)
+  assert.equal(executions, 1, "persistent token: old page redeems after takeover without reload")
   assert.doesNotMatch(page.elements.status.textContent, /待核实/)
-  assert.equal(page.elements.code.value, "kept-code")
-  page.elements.account.onchange()
-  assert.equal(page.elements.status.textContent, "")
+  assert.equal(page.elements.code.value, "", "success clears the code")
   page.elements.reload.onclick()
   assert.equal(page.reloads(), 1)
-  assert.equal(executions, 0)
+  assert.equal(executions, 1, "reload must not submit again")
 })
 
 test("closed follower never takes over after the old service closes", async t => {
@@ -446,7 +445,9 @@ test("follower stops following a peer whose identity changes", async t => {
 test("same service/version reuses port; other owner is a clear failure", async t => {
   const f = await fixture(t)
   const tools = { redeem_code: { execute() {} }, redeem_history: { execute() {} } }
-  await assert.rejects(startRedeemUI({ port: f.svc.port, tools, storeDir: "another-config", readStore: () => store }), /uiPort/)
+  const otherDir = mkdtempSync(join(tmpdir(), "keyruo-other-config-"))
+  t.after(() => rmSync(otherDir, { recursive: true, force: true }))
+  await assert.rejects(startRedeemUI({ port: f.svc.port, tools, storeDir: otherDir, readStore: () => store }), /uiPort/)
   await assert.rejects(follow(f.svc.port, { version: "different-version" }), /uiPort/)
   const same = await startRedeemUI({ port: f.svc.port, tools, readStore: () => store })
   assert.equal(same.reused, true)

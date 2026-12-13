@@ -45,8 +45,10 @@ const pickText = (...values) => {
   return undefined
 }
 // 0/负/NaN 一律回退默认（0 = 禁用超时是另一种语义，不在这里打开）。
+// A5：只认 string/finite number——敌意宿主选项 {toString:null,valueOf:null}（JSON.parse 可产出）
+//     裸 Number(v) 抛 TypeError 炸整个插件注册；布尔 true 也不得被吞成 1ms。一律 fail-closed 回退。
 const positiveMs = (v, fallback) => {
-  const n = Number(v)
+  const n = typeof v === "number" ? v : (typeof v === "string" && v.trim() !== "" ? Number(v) : NaN)
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback
 }
 

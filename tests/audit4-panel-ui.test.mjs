@@ -353,7 +353,7 @@ test("D3 stale-token 403 still guides a manual reload without executing", async 
   const f = await fixture(t)
   const page = await runPage(f.html, async url => {
     if (url.pathname === "/api/accounts") return Response.json({ accounts: [{ id: ID("keyruo#a"), panel: true }] })
-    return Response.json({ message: "页面已过期", code: "UI_TOKEN_STALE" }, { status: 403 })
+    return Response.json({ message: "页面已过期", code: "UI_TOKEN_STALE", submitted: false }, { status: 403 })
   })
   page.select()
   await page.elements.redeem.onclick()

@@ -36,28 +36,58 @@ export const numOrNull = (v) => {
   return null
 }
 
-// 限量读流：超过 limit 立刻停止并 cancel，绝不把整段大响应读进内存。
-async function readBody(res, limit = MAX_BODY_BYTES) {
+// 敌意选项/参数统一数值闸（A5-N1）：只认 string/finite number；bool/object/null/空白 → fallback。
+// 绝不裸 Number(v)：{toString:null} 会 TypeError 崩调用方（panelRequest/createKeyRuoTools 直接注入可达）。
+// 0/负 → fallback：超时旋钮 0 语义是「用默认」而非「禁用」，与 tools hopCap/budget 同口径。
+export const positiveMs = (v, fallback) => {
+  const n = numOrNull(v)
+  return n !== null && n > 0 ? n : fallback
+}
+
+// 把 promise 与 signal 竞速：signal  abort 即拒绝（AbortError），让上层归一 timedOut/aborted。
+// 用于响应体读取——超时定时器 abort ctrl 后，body 读取必须随之终止，绝不挂死（A5-B1）。
+const raceSignal = (p, signal) => {
+  if (!signal) return p
+  if (signal.aborted) return Promise.reject(Object.assign(new Error("请求已取消"), { name: "AbortError" }))
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(Object.assign(new Error("请求已取消"), { name: "AbortError" }))
+    signal.addEventListener("abort", onAbort, { once: true })
+    p.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort))
+  })
+}
+
+// 限量 + 限时读流：超过 limit 立刻停止并 cancel；signal abort（超时/取消）立刻终止并 cancel。
+// 无 reader 回退同样限时限量，绝不裸 res.text() 挂死或无界读（omniai/penguin 教训）。
+async function readBody(res, limit = MAX_BODY_BYTES, signal) {
   const body = res?.body
   if (!body || typeof body.getReader !== "function") {
-    const text = await res.text().catch(() => "")
-    return { text: String(text ?? ""), truncated: false }
+    let text = ""
+    try {
+      text = String((await raceSignal(Promise.resolve().then(() => res.text()), signal)) ?? "")
+    } catch (error) {
+      // 超时/取消必须上抛，让 panelRequest 归一 timedOut/aborted；text() 自身失败容忍为空。
+      if (signal?.aborted) throw error
+    }
+    if (text.length > limit) return { text: text.slice(0, limit), truncated: true }
+    return { text, truncated: false }
   }
   const reader = body.getReader()
   const chunks = []
   let size = 0
   let truncated = false
+  let done = false
   try {
     for (;;) {
-      const { done, value } = await reader.read()
-      if (done) break
-      const buf = value instanceof Uint8Array ? value : new Uint8Array(value)
+      const r = await raceSignal(reader.read(), signal)
+      if (r.done) { done = true; break }
+      const buf = r.value instanceof Uint8Array ? r.value : new Uint8Array(r.value)
       chunks.push(buf)
       size += buf.byteLength
       if (size >= limit) { truncated = true; break }
     }
   } finally {
-    if (truncated) { try { await reader.cancel() } catch { /* 已关闭 */ } }
+    // 未读完（超限/超时/取消）一律 cancel，释放底层流，绝不泄漏。
+    if (!done) { try { await reader.cancel() } catch { /* 已关闭 */ } }
   }
   const merged = new Uint8Array(Math.min(size, limit))
   let offset = 0
@@ -97,7 +127,7 @@ export async function panelRequest({
   timer = setTimeout(() => {
     timedOut = true
     ctrl.abort(new Error("panel timeout"))
-  }, Math.max(1, Number(timeoutMs) || PANEL_TIMEOUT_MS))
+  }, Math.max(1, positiveMs(timeoutMs, PANEL_TIMEOUT_MS)))
   try {
     const res = await fetchImpl(`${panelBase}${path}`, {
       method,
@@ -105,7 +135,7 @@ export async function panelRequest({
       ...(payload !== undefined ? { body: payload } : {}),
       signal: merged,
     })
-    const { text, truncated } = await readBody(res)
+    const { text, truncated } = await readBody(res, MAX_BODY_BYTES, merged)
     let json = null
     try {
       json = text ? JSON.parse(text) : null
@@ -142,22 +172,22 @@ export function failureOf(result) {
   if (!result || result.aborted) return { aborted: true }
   if (result.networkError) return { kind: "network", message: String(result.error?.message ?? result.error ?? "网络错误") }
   if (result.timedOut) return { kind: "timeout", message: "面板请求超时" }
-  if (result.truncated) return { kind: "oversize", httpStatus: result.httpStatus, message: `面板响应体超过 ${MAX_BODY_BYTES} 字节上限` }
-  if (result.html) return { kind: "shell", httpStatus: result.httpStatus, message: "面板返回 HTML 壳页（可能被风控或维护页拦截）" }
+  // 敌意 httpStatus/retryAfter（{toString:null} 等）绝不裸 Number()/String()：统一安全提取（A5-N2）。
+  const hs = numOrNull(result.httpStatus) ?? 0
+  const retryAfter = (typeof result.retryAfter === "string" || typeof result.retryAfter === "number") ? result.retryAfter : null
+  if (result.truncated) return { kind: "oversize", httpStatus: hs, message: `面板响应体超过 ${MAX_BODY_BYTES} 字节上限` }
+  if (result.html) return { kind: "shell", httpStatus: hs, message: "面板返回 HTML 壳页（可能被风控或维护页拦截）" }
   const j = result.json
   if (!j || typeof j !== "object" || Array.isArray(j)) {
-    return { kind: "bad_body", httpStatus: result.httpStatus, message: "面板返回空或非 JSON 响应体" }
+    return { kind: "bad_body", httpStatus: hs, message: "面板返回空或非 JSON 响应体" }
   }
   const reason = typeof j.reason === "string" ? j.reason.trim() : ""
   const message = typeof j.message === "string" ? j.message.trim() : ""
-  const retryAfter = result.retryAfter
   const code = j.code
   const codeText = codeTextOf(code)
   const numeric = typeof code === "string" || typeof code === "number" ? Number(code) : NaN
   // 200 信封里的数字业务码（401/403/429/5xx）升格为 http_status，分类按真实错误层级走。
-  const status = Number(result.httpStatus) >= 400
-    ? Number(result.httpStatus)
-    : (Number.isFinite(numeric) && numeric > 0 ? numeric : Number(result.httpStatus))
+  const status = hs >= 400 ? hs : (Number.isFinite(numeric) && numeric > 0 ? numeric : hs)
   // 显式拒绝优先：success:false / ok:false（含大小写不敏感字符串形态）绝不能因为 code 是 undefined 被当成功。
   if (rejectedFlag(j.success) || rejectedFlag(j.ok)) {
     return { code: reason || codeTextOf(j.error?.code) || codeText || "ENVELOPE_REJECTED", message, httpStatus: status, retryAfter }
@@ -167,11 +197,11 @@ export function failureOf(result) {
     return { code: "MALFORMED_ENVELOPE", message: message || "面板响应缺少业务码", httpStatus: status, retryAfter }
   }
   if (codeText === "0") {
-    if (Number(result.httpStatus) >= 400) {
-      return { code: `HTTP_${result.httpStatus}`, message, httpStatus: Number(result.httpStatus), retryAfter }
+    if (hs >= 400) {
+      return { code: `HTTP_${hs}`, message, httpStatus: hs, retryAfter }
     }
     if (!nonEmptyData(j.data)) {
-      return { code: "EMPTY_DATA", message: message || "面板返回空 data", httpStatus: result.httpStatus, retryAfter }
+      return { code: "EMPTY_DATA", message: message || "面板返回空 data", httpStatus: hs, retryAfter }
     }
     return null
   }
@@ -255,7 +285,9 @@ const AUTH_CODES = new Set([
 const RATE_CODES = new Set(["REDEEM_RATE_LIMITED", "RATE_LIMITED", "TOO_MANY_REQUESTS", "429"])
 
 const retryAfterOf = (failure, fallback) => {
-  const raw = String(failure?.retryAfter ?? "").trim()
+  const ra = failure?.retryAfter
+  // 敌意 retryAfter 对象绝不裸 String()（A5-N2）：只认 string/number，其余回退。
+  const raw = (typeof ra === "string" || typeof ra === "number") ? String(ra).trim() : ""
   const n = Number(raw)
   if (raw !== "" && Number.isFinite(n) && n > 0) return Math.min(600, Math.max(1, Math.round(n)))
   return fallback
@@ -266,7 +298,7 @@ const retryAfterOf = (failure, fallback) => {
 export function classifyPanelError(failure, { method = "POST" } = {}) {
   const code = normCode(failure?.code)
   const table = CLASSES[code]
-  const httpStatus = Number(failure?.httpStatus ?? 0) || null
+  const httpStatus = numOrNull(failure?.httpStatus) || null
   const isPost = String(method).toUpperCase() === "POST"
   const messageText = typeof failure?.message === "string" ? failure.message : ""
   const out = {
@@ -535,7 +567,9 @@ export function redeemOnce({ code, token, ua, fetchImpl, signal, timeoutMs, pane
 
 // GET 兑换历史（只读）。page 固定 1，page_size 由调用方夹在 1..20。
 export async function fetchRedeemHistory({ token, ua, limit = 10, fetchImpl, signal, timeoutMs, panelBase = PANEL_BASE } = {}) {
-  const size = Math.min(HISTORY_PAGE_SIZE_MAX, Math.max(1, Math.floor(Number(limit) || 10)))
+  // limit 只认 string/finite number；bool/object/敌意 → 默认 10（A5-N3，绝不裸 Number(limit)||10 收 bool/崩）。
+  const n = numOrNull(limit)
+  const size = Math.min(HISTORY_PAGE_SIZE_MAX, Math.max(1, Math.floor(n === null ? 10 : n)))
   const result = await panelRequest({
     path: `${HISTORY_PATH}?page=1&page_size=${size}`,
     method: "GET",
