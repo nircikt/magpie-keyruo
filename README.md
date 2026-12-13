@@ -27,6 +27,12 @@ KeyRuo（KEY RUO / api.keyruo.com）的 magpie provider 插件：把该站点的
 - 凭据读取器抛错/宿主取消 → `kept`（取消带 `cancelled:true`），不裸抛、不废账号；body 读取限时限量（1MiB 帽）
 - 超时（默认 15s，可注入）只给 `error`，不标 `expired`
 
+## v0.3.10 更新
+
+- **换成 ShellExecute 路径唤起**：Windows 改用 `cmd /c start "" tg://resolve?domain=keyruobot`（ShellExecute），而不是 `explorer.exe`。实测：Telegram 最小化时，`explorer.exe` 只把链接交过去、窗口仍旧最小化；`start` 会激活处理程序窗口，1 秒内恢复并到前台。Node 侧同一 spawn 方式已复现（最小化 → 唤起 → 窗口恢复）。
+- 0.3.9 的 PowerShell 置前脚本保留为兜底（非前台进程的 `SetForegroundWindow` 会被前台锁拒绝，因此只作补充，不作为主路径）。
+- 回环服务签到、令牌闸、固定目标、手动 https 出口与测试不变。
+
 ## v0.3.9 更新
 
 - **真机复测发现 0.3.8 的置前无效**：签到深链确实把 Telegram 切到 @keyruobot（窗口标题变化），但焦点仍在 magpie 面板：`SetForegroundWindow` 从非前台进程调用被 Windows 前台锁拒绝。现改为 `ShowWindow(SW_RESTORE)` + `BringWindowToTop` + `SwitchToThisWindow(hwnd, true)`，再兜底 `SetForegroundWindow`；独立复现中该组合可把最小化/后台的 Telegram 切到前台。

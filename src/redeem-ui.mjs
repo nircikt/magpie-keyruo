@@ -39,8 +39,10 @@ function focusTelegramWindow() {
 }
 function launchTelegramCheckin() {
   const fire = (target) => {
+    // `cmd /c start "" <link>` goes through ShellExecute, which activates the handler window;
+    // explorer.exe hands the link over but leaves an existing Telegram window minimized.
     const child = process.platform === "win32"
-      ? spawn("explorer.exe", [target], { detached: true, stdio: "ignore", windowsHide: true })
+      ? spawn("cmd.exe", ["/c", "start", "", target], { detached: true, stdio: "ignore", windowsHide: true })
       : process.platform === "darwin"
         ? spawn("open", [target], { detached: true, stdio: "ignore" })
         : spawn("xdg-open", [target], { detached: true, stdio: "ignore" })
