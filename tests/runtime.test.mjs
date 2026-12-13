@@ -74,6 +74,7 @@ test("复核回归：二进制 body 的 stream:true 也走流式路径", async (
     const out = await relay("https://api.example/v1/chat/completions", { method: "POST", body })
     assert.equal(out.status, 200)
     assert.equal(readCount, 1)
+    await out.body.cancel() // This assertion-only consumer deliberately abandons the stream.
   }
 })
 

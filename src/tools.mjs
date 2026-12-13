@@ -20,6 +20,7 @@ import { homedir } from "node:os"
 import { join } from "node:path"
 
 import { dedupeByToken } from "./auth.mjs"
+import { raceAbort, isAbortError } from "./abort.mjs"
 import { generationOf, storedSession, rotateStoredSession } from "./panel-store.mjs"
 import { PROVIDER } from "./provider.mjs"
 import { maskCode, scrubCode, scrubValue } from "./mask.mjs"
@@ -167,6 +168,26 @@ function activityOf(data, code) {
     out[key] = scrubValue(src[key], code)
   }
   return out
+}
+
+// 去重键必须取脱敏前的原始 code/used_at/status（pick 优先级与 maskItem 一致）：
+// maskCode 把 ≤8 位短码全遮成 ******、长码只留首尾，不同码会得到相同 mask，
+// 按 code_masked 去重会把同时间同状态的不同兑换记录静默丢行。
+// 原始值只进本函数局部 Set，绝不进返回值/日志。
+const rawHistoryKey = (item) => {
+  const src = item && typeof item === "object" ? item : {}
+  const pick = (...keys) => {
+    for (const key of keys) if (src[key] !== undefined && src[key] !== null) return src[key]
+    return null
+  }
+  const code = textOf(pick("code", "redeem_code", "redeemCode"))
+  // 缺码记录没有可靠身份，不据空串合并；JSON 数组编码避免字段中 NUL 引起拼接碰撞。
+  if (!code) return null
+  return JSON.stringify([
+    code,
+    textOf(pick("used_at", "usedAt", "redeemed_at", "redeemedAt")),
+    textOf(pick("status", "state")),
+  ])
 }
 
 const numOf = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null)
@@ -319,12 +340,11 @@ export function createKeyRuoTools({
       })
     }
     const key = JSON.stringify(["keyruo-panel", accountKey, cred.refresh])
-    return dedupeByToken(key, async () => {
+    const shared = dedupeByToken(key, async () => {
       const out = await refreshPanelSession({
         refreshToken: cred.refresh,
         ua: cred.ua,
         fetchImpl,
-        signal,
         timeoutMs: hopTimeoutMs,
       })
       if (!out.ok) throw Object.assign(new Error(out.message || "面板会话刷新失败"), { refreshOut: out })
@@ -333,6 +353,13 @@ export function createKeyRuoTools({
       const out = error?.refreshOut ?? {}
       return { ok: false, aborted: out.aborted === true, failure: out.failure, message: out.message ?? String(error?.message ?? error) }
     })
+    // 共享刷新不携带首个调用方的 signal：一方取消只让该方立即返回，绝不毒化搭车方。
+    if (!signal) return shared
+    try { return await raceAbort(shared, signal) }
+    catch (error) {
+      if (isAbortError(error)) return { ok: false, aborted: true, message: "刷新已取消" }
+      throw error
+    }
   }
 
   return {
@@ -627,14 +654,18 @@ export function createKeyRuoTools({
           }
         }
 
-        // 收敛：同 code_masked + used_at + status 只留一条（服务端可能因分页/重试给重复行）。
+        // 收敛：同原始 code + used_at + status 只留一条（服务端可能因分页/重试给重复行）。
+        // 绝不能用 code_masked 做键：不同码可能同 mask（短码全 ******、长码只留首尾），会误丢行。
         const seen = new Set()
         const items = []
-        for (const item of out.items.map((row) => maskItem(row))) {
+        for (const row of out.items) {
+          const item = maskItem(row)
           if (!item.code_masked && !item.type && !item.status) continue
-          const key = `${item.code_masked}\u0000${item.used_at}\u0000${item.status}`
-          if (seen.has(key)) continue
-          seen.add(key)
+          const key = rawHistoryKey(row)
+          if (key !== null) {
+            if (seen.has(key)) continue
+            seen.add(key)
+          }
           items.push(item)
         }
         return {

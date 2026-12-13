@@ -14,7 +14,7 @@
 //   KR  TTFB 可注入（默认 75s）、SSE error-first + 仅"未终止残留"1MiB guard；
 //       200 错误信封/text/html 壳页归一；idle timeout 注入 OpenAI 形状错误 SSE + x-magpie 头。
 import { modelOfBody } from "./keys.mjs"
-import { isAbortError } from "./abort.mjs"
+import { isAbortError, abortError } from "./abort.mjs"
 import { ApiError, asApiError, errorResponse, errorResponseOf, retryAfterSeconds, isAuthCode, isCreditCode, isModelCode, CODES } from "./errors.mjs"
 
 // 既有实测平均 55.9s 是请求总耗时，未单独测量 TTFB，不能据此推断首字节时间。
@@ -33,6 +33,7 @@ const normTtfb = (v) => {
 const IDLE_TIMEOUT_MS = 120_000           // body 两帧真实
 const RETRY_DELAY_MS = 300
 const IDLE_POLL_MS = 5_000                // 看门狗轮询间隔（远小于 IDLE_TIMEOUT，命中判定看 lastDataAt）
+const MAX_ERR_BODY = 64 * 1024            // 错误体读取上限（X1：限时限量，绝不无界读错误响应）
 const MAX_SSE_CARRY = 1024 * 1024         // 仅未终止残留行上限；完整帧总量不设限（防误杀合法大流）
 const DLF = String.fromCharCode(10)
 const CRLF = String.fromCharCode(13, 10)
@@ -43,11 +44,55 @@ const SUCCESS_CODES = new Set(["0", "200", "ok", "success", "okay"])
 // B14：二进制 content-type 绝不读 body
 const BINARY_CT = /(image|audio|video|octet-stream)/i
 
+// 限时限量、取消感知的 body 读取（X1）。错误体用小上限+空闲超时；合法 200 正文不设上限
+// 但仍响应取消。超时/取消以抛错传出，由调用方决定 499/诊断兜底；截断时 cancel 上游流。
+async function readText(res, { limit = Infinity, ms = 0, signal } = {}) {
+  if (signal?.aborted) throw abortError()
+  const body = res?.body
+  if (!body || typeof body.getReader !== "function") return await res.text()
+  const reader = body.getReader()
+  const decoder = new TextDecoder()
+  let text = "", size = 0, completed = false
+  try {
+    for (;;) {
+      let timer, onAbort
+      const racers = []
+      if (signal?.aborted) throw abortError()
+      if (ms > 0) racers.push(new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new ApiError(504, CODES.upstream, "Upstream body idle timeout")), ms)
+      }))
+      if (signal) racers.push(new Promise((_, reject) => {
+        onAbort = () => reject(abortError())
+        signal.addEventListener("abort", onAbort, { once: true })
+      }))
+      let chunk
+      try { chunk = await Promise.race([reader.read(), ...racers]) }
+      finally {
+        clearTimeout(timer)
+        if (onAbort) signal.removeEventListener("abort", onAbort)
+      }
+      const { done, value } = chunk
+      if (done) { completed = true; break }
+      const buf = value instanceof Uint8Array ? value : new Uint8Array(value)
+      const take = Math.min(buf.byteLength, limit - size)
+      text += decoder.decode(buf.subarray(0, take), { stream: true })
+      size += take
+      if (size >= limit) break
+    }
+    text += decoder.decode()
+  } finally {
+    // Never await cancel: a broken upstream cancel hook may itself stall.
+    if (!completed) { try { Promise.resolve(reader.cancel()).catch(() => {}) } catch {} }
+    try { reader.releaseLock() } catch {}
+  }
+  return text
+}
+
 // P-a：不再 clone()。读一次 text，JSON.parse 判业务码；
 // 有错返回 ApiError，无错/非 JSON 重包 Response 原样返回（内容与头都不丢）。
 // 调用方用 instanceof Response 区分两种返回。
-async function sniffBusinessError(res) {
-  const text = await res.text().catch(() => "")
+async function sniffBusinessError(res, signal, ms) {
+  const text = await readText(res, { signal, ms })
   // U2：读 body 后重建 Response 必须删压缩头——body 已解码，带 gzip/length 头下游解明文失败
   const repack = () => {
     const headers = new Headers(res.headers)
@@ -62,8 +107,8 @@ async function sniffBusinessError(res) {
     const codeIsBad = code !== undefined && code !== null && !SUCCESS_CODES.has(String(code).toLowerCase())
     const errObjIsBad = payload?.error && typeof payload.error === "object" &&
       !!(payload.error.message || payload.error.code)
-    if (codeIsBad || errObjIsBad)
-      return asApiError(res.status, payload, { retryAfter: retryAfterSeconds(res.headers.get("retry-after")) })
+    if (codeIsBad || errObjIsBad || payload?.success === false || payload?.ok === false)
+      return asApiError(502, payload, { retryAfter: retryAfterSeconds(res.headers.get("retry-after")) })
   } catch { /* 不是 JSON：走下面的壳页嗅探 */ }
   // P1-7：上游 200 返回 text/html 壳页（限流页/网关错误页）必须归一 502 + 诊断，绝不假绿透传。
   const ct = (res.headers.get("content-type") ?? "").toLowerCase()
@@ -100,6 +145,7 @@ function sseFrameError(payload, rawStatus = 200) {
   let status = Number.isInteger(payload?.status) ? payload.status : rawStatus
   if (isAuthCode(code, msg)) status = 401
   else if (isCreditCode(code, msg)) status = 402
+  else if (status < 400) status = 502
   if (payload?.error && typeof payload.error === "object" &&
       (payload.error.message || payload.error.code || payload.error.type))
     return asApiError(status, payload)
@@ -107,204 +153,194 @@ function sseFrameError(payload, rawStatus = 200) {
     return asApiError(status, payload)
   if (code !== undefined && code !== null && !SUCCESS_CODES.has(String(code).toLowerCase()))
     return asApiError(status, payload)
-  if (payload?.success === false) return asApiError(status, payload)
+  if (payload?.success === false || payload?.ok === false) return asApiError(status, payload)
   return null
 }
 
 // P1-9/P1-8: preflight the FIRST SSE event before choosing Response status.
 // - Error in first event -> real non-200 errorResponse with x-magpie-error headers (no false green).
 // - Otherwise replay buffered bytes verbatim and continue streaming; later errors use body error-first SSE.
-async function streamWithWatchdog(res, signal) {
+async function streamWithWatchdog(res, signal, idleMs = IDLE_TIMEOUT_MS) {
   const body = res.body
   if (!body) return res
   const reader = body.getReader()
   const decoder = new TextDecoder()
+  const encoder = new TextEncoder()
   const buffered = []
-  let peek = ""
-  let preErr = null
   let preDone = false
-  const firstBoundary = () => {
-    const i = peek.indexOf(DLF + DLF)
-    return i >= 0 ? i : peek.indexOf(CRLF + CRLF)
+  let boundaries = 0
+  let carry = "", carryBytes = 0, skipLf = false
+  let eventDataLines = [], eventBytes = 0
+  let lastDataAt = Date.now()
+  const releaseReader = () => { try { reader.releaseLock() } catch { /* pending read */ } }
+  const cancelReader = (reason) => {
+    try { Promise.resolve(reader.cancel(reason)).then(releaseReader, releaseReader) }
+    catch { /* source cancel can throw */ }
+    finally { releaseReader() } // A pending cancel hook must not retain the lock.
   }
-  try {
-    while (!preDone) {
-      const { value, done } = await reader.read()
-      if (done) { preDone = true; break }
-      buffered.push(value)
-      peek += decoder.decode(value, { stream: true })
-      const cut = firstBoundary()
-      if (cut >= 0) {
-        const eventText = peek.slice(0, cut + 4)
-        const lines = eventText.split(/\r?\n/)
-        const dataLines = lines.filter(l => l.startsWith(PRE)).map(l => l.slice(PRE.length).trimStart())
-        const joined = dataLines.join(""), joined2 = dataLines.join(DLF)
-        if (dataLines.length && joined !== "[DONE]") {
-          for (const text of [joined, joined2]) { try { const p = JSON.parse(text); preErr = sseFrameError(p, res.status); if (preErr) break } catch { /* try next */ } }
-        }
-        break
-      }
-      const tailLen = (peek.split(/\r?\n/).pop() || "").length
-      if (tailLen > MAX_SSE_CARRY) {
-        preErr = new ApiError(502, CODES.upstream, "SSE 未终止行超过 1MiB")
-        break
-      }
+  // One parser spans preflight and streaming. Bound each event, not the total
+  // stream/chunk: arbitrarily many complete small frames remain valid.
+  const flushEvent = () => {
+    boundaries++
+    const data = eventDataLines.join(DLF)
+    eventDataLines = []
+    eventBytes = 0
+    if (!data || data === "[DONE]") return
+    let payload
+    try { payload = JSON.parse(data) }
+    catch {
+      // Some upstreams split JSON string tokens across data lines. Preserve
+      // the existing compatibility fallback after trying standard SSE joining.
+      try { payload = JSON.parse(data.replace(/\n/g, "")) } catch { return }
     }
-  } catch (e) { preErr = e }
-  if (preErr) {
-    try { Promise.resolve(reader.cancel(preErr)).catch(() => {}) } catch { /* noop */ }
-    const out = errorResponseOf(preErr)
-    out.headers.set("x-magpie-error", "1")
-    out.headers.set("x-magpie-error-code", String(preErr.code ?? CODES.upstream))
-    out.headers.set("access-control-expose-headers", "x-magpie-error, x-magpie-error-code")
+    const err = sseFrameError(payload, res.status)
+    if (err) throw err
+  }
+  const processLine = (line) => {
+    if (line === "") { flushEvent(); return }
+    eventBytes += encoder.encode(line).byteLength + 1
+    if (eventBytes > MAX_SSE_CARRY) throw new ApiError(502, CODES.upstream, "SSE 未终止事件超过 1MiB")
+    if (line === "data" || line.startsWith("data:")) {
+      let data = line === "data" ? "" : line.slice(5)
+      if (data.startsWith(" ")) data = data.slice(1)
+      if (data.trim()) lastDataAt = Date.now()
+      eventDataLines.push(data)
+    }
+  }
+  const append = (part) => {
+    carryBytes += encoder.encode(part).byteLength
+    if (carryBytes > MAX_SSE_CARRY) throw new ApiError(502, CODES.upstream, "SSE 未终止行超过 1MiB")
+    if (eventBytes + carryBytes > MAX_SSE_CARRY) throw new ApiError(502, CODES.upstream, "SSE 未终止事件超过 1MiB")
+    carry += part
+    // A data line can arrive over many chunks without a newline. Only actual
+    // non-whitespace payload bytes renew idle time; comments/prefixes do not.
+    if (part.trim() && carry.startsWith("data:") && carry.slice(5).trim()) lastDataAt = Date.now()
+  }
+  const inspect = (text, eof = false) => {
+    let start = 0
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i]
+      if (skipLf) {
+        skipLf = false
+        if (ch === "\n") { start = i + 1; continue }
+      }
+      if (ch !== "\r" && ch !== "\n") continue
+      append(text.slice(start, i))
+      const line = carry
+      carry = ""; carryBytes = 0
+      processLine(line)
+      skipLf = ch === "\r"
+      start = i + 1
+    }
+    append(text.slice(start))
+    if (eof) {
+      if (carry) { processLine(carry); carry = ""; carryBytes = 0 }
+      flushEvent()
+    }
+  }
+
+  let preTimer, preOnAbort
+  const preRacers = [new Promise((_, reject) => {
+    preTimer = setTimeout(() => reject(new ApiError(504, CODES.upstream, "上游 SSE 首事件超时")), idleMs)
+  })]
+  if (signal) preRacers.push(new Promise((_, reject) => {
+    preOnAbort = () => reject(abortError())
+    if (signal.aborted) preOnAbort()
+    else signal.addEventListener("abort", preOnAbort, { once: true })
+  }))
+  try {
+    while (!boundaries && !preDone) {
+      const { value, done } = await Promise.race([reader.read(), ...preRacers])
+      if (done) { preDone = true; inspect(decoder.decode(), true); releaseReader(); break }
+      inspect(decoder.decode(value, { stream: true }))
+      buffered.push(value)
+    }
+  } catch (err) {
+    cancelReader(err)
+    if (isAbortError(err) || signal?.aborted) return errorResponse(499, CODES.requestCancelled, "请求已取消")
+    const out = errorResponseOf(err)
+    for (const [key, value] of Object.entries(errorHeadersFor(err))) out.headers.set(key, value)
     return out
+  } finally {
+    clearTimeout(preTimer)
+    if (preOnAbort) signal?.removeEventListener("abort", preOnAbort)
   }
 
   let settled = false
-  let closed = false
   let controllerRef
-  let onAbort
-  let lastDataAt = Date.now()
-  let carry = ""                       // 未终止的残留行：只对这个判 1MiB（P0-1）
-  let carryOverflow = false
-  let eventDataLines = []              // P1-8：同一事件多行 拼接后再 parse
-  let idleReject
-  const idlePromise = new Promise((_, reject) => { idleReject = reject })
-  const watchdog = setInterval(() => {
-    if (!settled && Date.now() - lastDataAt > IDLE_TIMEOUT_MS) idleReject(new Error("upstream idle timeout"))
-  }, IDLE_POLL_MS)
-  const headers = new Headers(res.headers)
-  headers.delete("content-length")
-  headers.delete("content-encoding")
-  headers.set("x-magpie-sse", "1")
-  headers.set("access-control-expose-headers", "x-magpie-error, x-magpie-error-code, x-magpie-sse")
-
+  let watchdog
   const cleanup = () => {
     clearInterval(watchdog)
-    if (onAbort) signal?.removeEventListener("abort", onAbort)
-  }
-  const cancelReader = (reason) => {
-    try { Promise.resolve(reader.cancel(reason)).catch(() => {}) } catch { /* reader 可能已释放 */ }
-  }
-  const safeClose = () => {
-    if (closed || !controllerRef) return
-    closed = true
-    try { controllerRef.close() } catch { /* 已 error/cancel，忽略 */ }
-  }
-  const safeError = (err) => {
-    if (closed || !controllerRef) return
-    closed = true
-    try { controllerRef.error(err) } catch { /* 已 close/cancel，忽略 */ }
-  }
-  onAbort = () => {
-    if (settled) return
-    settled = true
-    cleanup()
-    cancelReader(signal?.reason)
-    safeError(new Error("aborted"))
+    signal?.removeEventListener("abort", onAbort)
   }
   const finishWithError = (err) => {
     if (settled) return
     settled = true
     cleanup()
     cancelReader(err)
-    // late error cannot change HTTP status: body error-first + x-magpie-sse lets host detect.
-    if (!closed && controllerRef) {
-      try { controllerRef.enqueue(sseErrorChunk(err)) } catch { /* 流已关 */ }
-    }
-    safeClose()
-  }
-  const flushEvent = () => {
-    if (settled || eventDataLines.length === 0) return
-    const data = eventDataLines.join(DLF)
-    eventDataLines = []
-    if (data === "[DONE]") return
-    let payload
-    try { payload = JSON.parse(data) } catch { return }
-    const err = sseFrameError(payload, res.status)
-    if (err) finishWithError(err)
-  }
-  const processLine = (line) => {
-    if (carryOverflow || settled) return false
-    const trimmed = line.trim()
-    if (!trimmed) { flushEvent(); return true }
-    if (trimmed.startsWith(":")) return true
-    if (!trimmed.startsWith(PRE)) return true
-    lastDataAt = Date.now()
-    eventDataLines.push(trimmed.slice(PRE.length).trimStart())
-    return true
-  }
-
-  const pump = async () => {
+    // Previously forwarded partial lines/events must end before the error frame.
     try {
-      // replay preflight bytes verbatim (they were already decoded for inspection)
-      for (const b of buffered) {
-        if (settled) return
-        try { controllerRef.enqueue(b) } catch { return }
-      }
-      if (preDone) { cleanup(); safeClose(); return }
-      while (true) {
-        const chunk = await Promise.race([reader.read(), idlePromise].map((p) => Promise.resolve(p).then((r) => ({ r, ok: true })).catch((e) => ({ e, ok: false }))))
-        if (!chunk.ok) throw chunk.e
-        const { value, done } = chunk.r
-        if (done) {
-          if (!carryOverflow && carry.trim() && !processLine(carry)) return
-          if (!settled) flushEvent()
-          if (settled) { cleanup(); return }
-          cleanup()
-          safeClose()
-          return
-        }
-        let text
-        try { text = decoder.decode(value, { stream: true }) }
-        catch { text = "" }
-        if (carry.length + text.length > MAX_SSE_CARRY) {
-          const firstNl = text.indexOf(DLF)
-          const unterminated = carry + (firstNl < 0 ? text : text.slice(0, firstNl))
-          if (unterminated.length > MAX_SSE_CARRY) {
-            carryOverflow = true
-            finishWithError(new ApiError(502, CODES.upstream, "SSE 未终止行超过 1MiB"))
-            return
-          }
-        }
-        carry += text
-        let nl
-        while (!settled && (nl = carry.indexOf(DLF)) >= 0) {
-          const line = carry.slice(0, nl).replace(/\r$/, "")
-          carry = carry.slice(nl + 1)
-          if (!processLine(line)) return
-        }
-        if (!settled) {
-          try { controllerRef.enqueue(value) } catch { /* 已 error/cancel */ }
-        }
-      }
-    } catch (error) {
-      if (!settled) finishWithError(error)
-    }
+      controllerRef.enqueue(encoder.encode("\n\n"))
+      controllerRef.enqueue(sseErrorChunk(err))
+      controllerRef.close()
+    } catch { /* downstream already closed */ }
   }
-
+  const onAbort = () => {
+    if (settled) return
+    settled = true
+    cleanup()
+    cancelReader(signal?.reason)
+    try { controllerRef.error(abortError()) } catch { /* downstream already closed */ }
+  }
+  const headers = new Headers(res.headers)
+  headers.delete("content-length")
+  headers.delete("content-encoding")
+  headers.set("x-magpie-sse", "1")
+  headers.set("access-control-expose-headers", "x-magpie-error, x-magpie-error-code, x-magpie-sse")
   const stream = new ReadableStream({
     start(controller) {
       controllerRef = controller
-      if (signal) {
-        if (signal.aborted) { onAbort(); return }
-        signal.addEventListener("abort", onAbort, { once: true })
-      }
-      pump().catch((e) => { if (!settled) finishWithError(e) })
+      if (signal?.aborted) { onAbort(); return }
+      signal?.addEventListener("abort", onAbort, { once: true })
+      // Buffered bytes have already passed the same parser, including every
+      // subsequent event and the final partial line in the first chunk.
+      for (const bytes of buffered) controller.enqueue(bytes)
+      buffered.length = 0
+      if (preDone) { settled = true; cleanup(); controller.close(); return }
+      watchdog = setInterval(() => {
+        if (!settled && Date.now() - lastDataAt > idleMs)
+          finishWithError(new ApiError(504, CODES.upstream, "upstream idle timeout"))
+      }, Math.max(1, Math.min(IDLE_POLL_MS, Math.floor(idleMs / 4))))
+    },
+    async pull(controller) {
+      if (settled) return
+      try {
+        const { value, done } = await reader.read()
+        if (settled) return
+        if (done) {
+          inspect(decoder.decode(), true)
+          settled = true
+          cleanup()
+          releaseReader()
+          controller.close()
+          return
+        }
+        inspect(decoder.decode(value, { stream: true }))
+        if (!settled) controller.enqueue(value)
+      } catch (err) { if (!settled) finishWithError(err) }
     },
     cancel(reason) {
-      if (settled) return undefined
+      if (settled) return
       settled = true
-      closed = true
       cleanup()
       cancelReader(reason)
-      return undefined
     },
   })
   return new Response(stream, { status: res.status, statusText: res.statusText, headers })
 }
-export function createRelay({ fetchImpl, getAuth, tokenOf, resolveToken, resolveModels, getHeaders = () => ({}), ttfbMs = DEFAULT_TTFB_TIMEOUT_MS }) {
+export function createRelay({ fetchImpl, getAuth, tokenOf, resolveToken, resolveModels, getHeaders = () => ({}), ttfbMs = DEFAULT_TTFB_TIMEOUT_MS, idleMs = IDLE_TIMEOUT_MS }) {
   const ttfbTimeoutMs = normTtfb(ttfbMs)
+  const idleTimeoutMs = Number.isFinite(Number(idleMs)) && Number(idleMs) >= 1 ? Math.min(2_147_483_647, Math.floor(Number(idleMs))) : IDLE_TIMEOUT_MS
   // B1：TTFB 超时与外层取消共用一个 AbortController —— 超时会真正 abort 底层请求，
   // 第一次请求不会继续在上游跑（生成/计费）；abort 信号 promise 参与 race 保证 race 立即结束。
   async function rawFetch(url, init, token) {
@@ -314,7 +350,7 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, resolveToken, resolve
     const outer = init?.signal
     const ctrl = new AbortController()
     const onOuterAbort = () => ctrl.abort(outer.reason)
-    if (outer?.aborted) ctrl.abort(outer.reason)
+    if (outer?.aborted) throw abortError()
     else if (outer) outer.addEventListener("abort", onOuterAbort, { once: true })
     let timer
     const abortPromise = new Promise((_, reject) => {
@@ -329,6 +365,7 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, resolveToken, resolve
     } finally {
       clearTimeout(timer)
       if (outer) outer.removeEventListener("abort", onOuterAbort)
+      // Body consumers own cancellation after headers, including reader.cancel().
     }
   }
 
@@ -380,7 +417,8 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, resolveToken, resolve
         // B1：只对 GET 的连接层失败重试一次；超时/取消/写端点绝不重试——
         // 对 /chat/completions 重发 = 双倍计费（contract.md §P3.5 自家铁律）
         const isGet = method === "GET"
-        const aborted = request.signal?.aborted || /timeout|abort/i.test(String(error?.message ?? ""))
+        if (request.signal.aborted || isAbortError(error)) return errorResponse(499, CODES.requestCancelled, "请求已取消")
+        const aborted = /timeout|abort/i.test(String(error?.message ?? ""))
         if (aborted) {
           // TTFB/取消真实 aborted：GET 连接错误可重试，但超时一律 504 出口（宿主识别）。
           if (/timeout/i.test(String(error?.message ?? ""))) return errorResponse(504, CODES.upstream, "上游首字节超时")
@@ -394,8 +432,12 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, resolveToken, resolve
 
     if (path.endsWith("/models")) {
       if (!res.ok) {
-        // B13：/models 错误也读 body 拿 code/message，别把上游诊断信息丢成"请求失败"
-        const text = await res.text().catch(() => "")
+        // B13：/models 错误也读 body 拿 code/message；X1：错误体限时限量，挂死/超大不拖垮宿主。
+        let text = ""
+        try { text = await readText(res, { limit: MAX_ERR_BODY, ms: idleTimeoutMs, signal: request.signal }) } catch (error) {
+          if (isAbortError(error) || request.signal.aborted) return errorResponse(499, CODES.requestCancelled, "请求已取消")
+          // Preserve the known upstream error status on a diagnostic body timeout.
+        }
         let payload
         try { payload = JSON.parse(text) } catch { payload = { message: text } }
         return errorResponseOf(asApiError(res.status, payload, { retryAfter: retryAfterSeconds(res.headers.get("retry-after")) }))
@@ -405,7 +447,11 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, resolveToken, resolve
 
     // 非 200：读文本拿 code/message，归一后返回 OpenAI 形状错误（O9：透传上游 Retry-After）
     if (res.status !== 200) {
-      const text = await res.text().catch(() => "")
+      let text = ""
+      try { text = await readText(res, { limit: MAX_ERR_BODY, ms: idleTimeoutMs, signal: request.signal }) } catch (error) {
+          if (isAbortError(error) || request.signal.aborted) return errorResponse(499, CODES.requestCancelled, "请求已取消")
+          // Preserve the known upstream error status on a diagnostic body timeout.
+        }
       let payload
       try { payload = JSON.parse(text) } catch { payload = { message: text } }
       return errorResponseOf(asApiError(res.status, payload, { retryAfter: retryAfterSeconds(res.headers.get("retry-after")) }))
@@ -414,9 +460,15 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, resolveToken, resolve
     // B2：200 按【响应】content-type 分路，不由请求体 stream 标志决定——
     //   SSE → 流式透传（不读 body）；二进制 → 原样；其余（JSON/text）→ sniff 业务码。
     const ct = (res.headers.get("content-type") ?? "").toLowerCase()
-    if (ct.includes("text/event-stream")) return await streamWithWatchdog(res, request.signal)
+    if (ct.includes("text/event-stream")) return await streamWithWatchdog(res, request.signal, idleTimeoutMs)
     if (BINARY_CT.test(ct)) return res
-    const out = await sniffBusinessError(res)
+    let out
+    try { out = await sniffBusinessError(res, request.signal, idleTimeoutMs) }
+    catch (error) {
+      if (isAbortError(error) || request.signal.aborted) return errorResponse(499, CODES.requestCancelled, "请求已取消")
+      if (error instanceof ApiError) return errorResponseOf(error)
+      throw error
+    }
     return out instanceof Response ? out : errorResponseOf(out)
   }
 }

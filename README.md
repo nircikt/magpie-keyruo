@@ -11,7 +11,7 @@ KeyRuo（KEY RUO / api.keyruo.com）的 magpie provider 插件：把该站点的
 - 面板域名：`https://keyruo.com`（面板 API）；`api.keyruo.com` 的 sk key 不能兑换兑换码（实测 401 `INVALID_TOKEN`）。
 - 模型目录：逐把分组 key 并发请求 `/v1/models` 并取并集，保留真实上游 id；模型名优先取 `display_name`（去空白）→ `name` → 静态兜底。聊天按目录实测归属选 key，目录临时失败时按面板平台兜底，不把 Claude key 误用于 GPT。**同一模型 id 出现在多个分组时确定性地归第一把 key（其倍率生效）——这是有意设计，不是 bug。**旧面板账号自动补读 keys，并只读采纳同登录代际的已轮换面板会话；首次升级时若原会话和轮换会话均已过期且没有快照，需要重新面板登录；读取成功后在配置目录保存 `keyruo-keys-acct-<账号哈希>.json` 凭据快照（每账号一个稳定文件，登录代际写在文件内，重新登录原子覆盖不留孤儿；本账号旧代际命名的快照与已删除账号的快照会被尽力清理），JWT 过期仍可用已获取的 API keys；不改宿主凭据文件。快照含凭据，按凭据文件管理，不分享。宿主取消信号全链穿透：取消的请求不发上游包、已在途的共享目录请求不被单个调用方取消毒化；补全类端点缺 `model` 字段返回 400（不是 404）。
 - 直连诊断（2026-12-13）：GPT 专线返回 `gpt-6.1-sol`，聊天 HTTP 200；Claude Haiku 5.5 / Opus 5.5 的直连聊天均 HTTP 503 `No available accounts`。目录可见不代表上游账号池可用，插件如实保留 503，不自动重发 POST。
-- 请求转发：`/v1/chat/completions`、`/v1/models` 等 OpenAI 兼容路径透传；SSE 首事件错误预检 → 真 401/429 + `x-magpie-error` 头（无 200 假绿）、后续错误帧优先、1MiB 仅未终止残留 carry 才护栏、空闲看门狗、200 JSON 错误信封归一、429 `Retry-After` 透传、POST 不重试
+- 请求转发：`/v1/chat/completions`、`/v1/models` 等 OpenAI 兼容路径透传；SSE 首事件错误预检 → 真 401/429 + `x-magpie-error` 头（无 200 假绿）、后续错误帧优先、未终止单行/单事件 1MiB（UTF-8 字节）护栏，完整小帧累计不受此上限限制、首事件 120s 预算与正文 120s 空闲看门狗、200 JSON 错误信封归一、429 `Retry-After` 透传、POST 不重试
 - 首字节超时（TTFB）预算默认 75s（既有实测平均 55.9s 是请求总耗时，未单独测量 TTFB），可用环境变量 `KEYRUO_TTFB_MS` 调整（clamp 5_000–300_000；非法值回退 75s）；也可在插件工厂选项传 `ttfbMs`（测试注入，下限 1ms）覆盖；超时返回 504，POST 不重试
 
 ## 额度字段
@@ -24,6 +24,14 @@ KeyRuo（KEY RUO / api.keyruo.com）的 magpie provider 插件：把该站点的
 - `daily_usage` 语义未经实测确认：只给 `aside` 的 display（如「3 次」），不给 `used`
 - 401 + 精确认证码（`API_KEY_REQUIRED` / `INVALID_API_KEY` / `API_KEY_DISABLED`）→ `signIn:"expired"`；401 非认证码只给 error；403/5xx/额度不可读 → `signIn:"kept"`，绝不标 expired
 - 超时（默认 15s，可注入）只给 `error`，不标 `expired`
+
+## v0.3.1 更新
+
+- SSE 首事件等待响应取消与超时；统一解析首分片和后续分片，检查同分片多个事件、半帧、EOF 末帧，支持 LF/CRLF/CR 与 `data:` 无空格。
+- 错误响应体最多读取 64KiB，读取期间空闲超时后取消上游；200 JSON 正文同样响应取消与空闲超时，不再永久挂起。宿主取消统一返回 499，POST 保持单次发送。
+- JSON/SSE 中显式 `success:false` / `ok:false` 返回真实错误，不冒充成功。
+- 兑换历史按脱敏前的代码、时间、状态内部去重，避免不同兑换码得到相同掩码后误删记录；输出仍只含脱敏码。
+- 注入路径的并发会话刷新不再由首个调用方的取消信号毒化：取消只影响该调用方，搭车方继续拿到共享刷新结果。
 
 ## v0.2.3 更新
 
@@ -77,7 +85,7 @@ magpie provider test keyruo
 ```powershell
 node --test --test-timeout=20000 tests/*.test.mjs
 node scripts/check.mjs
-node scripts/verify-release.mjs . v0.3.0 github:nircikt/magpie-keyruo#<sha>
+node scripts/verify-release.mjs . v0.3.1 github:nircikt/magpie-keyruo#<sha>
 ```
 
 ## 逆向依据
