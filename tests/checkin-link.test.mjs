@@ -119,18 +119,42 @@ test('check-in page auto-posts with its own token and launches exactly once', { 
   t.after(() => svc.close())
   const html = await fetch(`http://127.0.0.1:${svc.port}/checkin`).then((r) => r.text())
   const msg = { textContent: '' }
+  const origin = `http://127.0.0.1:${svc.port}`
   const sandbox = {
-    document: { getElementById: () => msg, body: { getBoundingClientRect: () => ({ height: 200 }) } },
+    document: { referrer: `${origin}/`, getElementById: () => msg, body: { getBoundingClientRect: () => ({ height: 200 }) } },
     parent: { postMessage() {} },
     ResizeObserver: class { observe() {} },
     URL,
-    location: { href: `http://127.0.0.1:${svc.port}/checkin` },
-    fetch: (url, init) => fetch(url, { ...init, headers: { ...init.headers, origin: `http://127.0.0.1:${svc.port}` } }),
+    location: { href: `${origin}/checkin`, origin },
+    fetch: (url, init) => fetch(url, { ...init, headers: { ...init.headers, origin } }),
   }
   new Script(/<script>([\s\S]*?)<\/script>/.exec(html)[1]).runInNewContext(sandbox)
   await new Promise((r) => setTimeout(r, 150))
   assert.equal(launched, 1)
   assert.match(msg.textContent, /已唤起 Telegram 机器人/)
+})
+
+test('check-in page refuses to launch when a foreign page navigated here', { timeout: 10000 }, async (t) => {
+  let launched = 0
+  const svc = await startRedeemUI({ port: 0, readStore: () => ({}), tools: TOOLS, openCheckin: () => { launched += 1; return true } })
+  t.after(() => svc.close())
+  const html = await fetch(`http://127.0.0.1:${svc.port}/checkin`).then((r) => r.text())
+  const origin = `http://127.0.0.1:${svc.port}`
+  for (const referrer of ['https://evil.example/attack', '', 'http://127.0.0.1:9/']) {
+    const msg = { textContent: '' }
+    const sandbox = {
+      document: { referrer, getElementById: () => msg, body: { getBoundingClientRect: () => ({ height: 200 }) } },
+      parent: { postMessage() {} },
+      ResizeObserver: class { observe() {} },
+      URL,
+      location: { href: `${origin}/checkin`, origin },
+      fetch: (url, init) => fetch(url, { ...init, headers: { ...init.headers, origin } }),
+    }
+    new Script(/<script>([\s\S]*?)<\/script>/.exec(html)[1]).runInNewContext(sandbox)
+    await new Promise((r) => setTimeout(r, 100))
+    assert.match(msg.textContent, /请从兑换页点击「每日签到」/, `referrer ${JSON.stringify(referrer)} must not launch`)
+  }
+  assert.equal(launched, 0, 'a top-level navigation from a remote page must not open Telegram')
 })
 
 test('POST /api/checkin is token-gated and launches the fixed bot only', { timeout: 10000 }, async (t) => {

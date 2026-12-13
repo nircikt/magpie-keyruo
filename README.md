@@ -27,6 +27,10 @@ KeyRuo（KEY RUO / api.keyruo.com）的 magpie provider 插件：把该站点的
 - 凭据读取器抛错/宿主取消 → `kept`（取消带 `cancelled:true`），不裸抛、不废账号；body 读取限时限量（1MiB 帽）
 - 超时（默认 15s，可注入）只给 `error`，不标 `expired`
 
+## v0.3.13 更新
+
+- **关掉最后一个「远端页面能弹 Telegram」的口子**：0.3.11 让 `GET /checkin` 不再直接唤起，但该页自身在加载后就带令牌 `POST /api/checkin`——任何远端页面用顶层导航（`location = 'http://localhost:3499/checkin'`）把用户带过来，页面照样自动发起唤起。现在该页只在 `document.referrer` 属于本服务时自动 POST；从外部页面/直接粘贴地址进入时只显示「请从兑换页点击「每日签到」」与手动 `https://t.me/keyruobot` 链接，不唤起。测试覆盖 `https://evil.example/…`、空 referrer、异端口三种进入方式（0 次唤起）与正常路径（恰好 1 次）。
+
 ## v0.3.12 更新
 
 - **修掉 0.3.11 引入的假告警**：令牌文件权限检查在 Windows 上每次都报 `KeyRuoUIWarning: 兑换页面令牌文件在当前平台可被其他用户读取（0600 未生效）`——Windows 的 POSIX mode 位是合成值（普通文件读作 `0o666`），实际由 NTFS ACL 管权限，位测试必然假阳。现只在非 Windows 平台做该检查（`warnTokenMode` 可注入平台，测试覆盖 Windows 静默 / POSIX 告警两条路径）。

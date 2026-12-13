@@ -138,12 +138,15 @@ const UI_STYLE = readFileSync(new URL("../ui/redeem.css", import.meta.url), "utf
 // The GET only serves a page; the launch itself happens through the token-gated POST the page
 // fires on load. An unauthenticated GET must never spawn anything: any external page could
 // otherwise trigger it with <img src> or a no-cors fetch (Host gate alone does not stop that).
+// The page also refuses to auto-post unless it was reached from this service: a remote page can
+// still navigate a victim here top-level, and an auto-post there would launch Telegram unasked.
 function checkinPage(port, token) {
   return `<!doctype html><html lang="zh"><meta charset="utf-8"><title>KeyRuo 签到</title><style>${UI_STYLE}</style><body class="entry"><p id="msg" class="note" role="status" aria-live="polite" style="padding:0 12px">正在唤起 Telegram 机器人 @keyruobot…</p><p class="note" style="padding:0 12px">若没有弹出窗口，请手动访问 <a href="${CHECKIN_URL}" target="_blank" rel="noopener noreferrer">${CHECKIN_URL}</a>。</p><div class="bar" style="padding:0 12px"><a class="linkbtn" href="http://localhost:${port}/">返回兑换页</a></div><script>
 const TOKEN=${jsonEscape(token)};
+const FROM_SERVICE=(document.referrer||'').startsWith(location.origin);
 const resize=()=>parent.postMessage({magpie:1,method:'size',params:{height:Math.min(320,Math.max(190,Math.ceil(document.body.getBoundingClientRect().height)))}},'*');
 new ResizeObserver(resize).observe(document.body);resize();
-(async()=>{try{const r=await fetch(new URL('api/checkin',location.href),{method:'POST',headers:{'x-keyruo-ui-token':TOKEN,'content-type':'application/json'},body:'{}'});document.getElementById('msg').textContent=r.ok?'已唤起 Telegram 机器人 @keyruobot。':'自动唤起失败，请手动访问 https://t.me/keyruobot';}catch(e){document.getElementById('msg').textContent='自动唤起失败，请手动访问 https://t.me/keyruobot';}resize();})();
+(async()=>{if(!FROM_SERVICE){document.getElementById('msg').textContent='请从兑换页点击「每日签到」，或手动访问 ${CHECKIN_URL}';resize();return;}try{const r=await fetch(new URL('api/checkin',location.href),{method:'POST',headers:{'x-keyruo-ui-token':TOKEN,'content-type':'application/json'},body:'{}'});document.getElementById('msg').textContent=r.ok?'已唤起 Telegram 机器人 @keyruobot。':'自动唤起失败，请手动访问 https://t.me/keyruobot';}catch(e){document.getElementById('msg').textContent='自动唤起失败，请手动访问 https://t.me/keyruobot';}resize();})();
 <\/script></body></html>`
 }
 
