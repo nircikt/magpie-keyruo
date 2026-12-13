@@ -1,5 +1,6 @@
 // Desktop provider-panel transport. No credentials or redemption codes enter options or logs.
 import { createServer } from "node:http"
+import { spawn } from "node:child_process"
 import { readFileSync, readdirSync, mkdirSync, openSync, writeFileSync, fsyncSync, closeSync, renameSync, unlinkSync, rmdirSync, statSync } from "node:fs"
 import { randomBytes, createHash, timingSafeEqual } from "node:crypto"
 import { join, resolve } from "node:path"
@@ -11,6 +12,25 @@ import { maskCode, scrubCode, scrubValue } from "./mask.mjs"
 const VERSION = createRequire(import.meta.url)("../package.json").version
 const MARKER = "magpie-keyruo-redeem-ui"
 const MAX_BODY = 8192
+// The provider panel is a sandbox iframe (no allow-popups): window.open is blocked and
+// navigating it to t.me lands on a frame-banned blank page. Launch the URL from the
+// loopback service instead, via the OS shell, so Telegram opens as a real app window.
+const CHECKIN_URL = "https://t.me/keyruobot"
+const CHECKIN_DEEPLINK = "tg://resolve?domain=keyruobot"
+function launchTelegramCheckin() {
+  const fire = (target) => {
+    const child = process.platform === "win32"
+      ? spawn("explorer.exe", [target], { detached: true, stdio: "ignore", windowsHide: true })
+      : process.platform === "darwin"
+        ? spawn("open", [target], { detached: true, stdio: "ignore" })
+        : spawn("xdg-open", [target], { detached: true, stdio: "ignore" })
+    child.once("error", () => {})
+    child.unref()
+  }
+  fire(CHECKIN_DEEPLINK)
+  // No tg: handler means nothing opens; the UI always shows the https address as a manual fallback.
+  return true
+}
 const CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src http://127.0.0.1:* http://localhost:*; frame-ancestors wails: http://wails.localhost http://127.0.0.1:* http://localhost:*; base-uri 'none'; form-action 'none'"
 
 // Transport-origin errors carry uiMessage so the outer catch may echo their (controlled) text.
@@ -25,6 +45,10 @@ export function uiPortOf(value, fallback = 3499) {
 }
 const jsonEscape = (value) => JSON.stringify(value).replace(/</g, "\\u003c")
 const UI_STYLE = readFileSync(new URL("../ui/redeem.css", import.meta.url), "utf8")
+
+function checkinPage(port) {
+  return `<!doctype html><html lang="zh"><meta charset="utf-8"><title>KeyRuo 签到</title><style>${UI_STYLE}</style><body class="entry"><p class="note" style="padding:0 12px">已尝试在 Telegram 中打开 @keyruobot 的签到会话。若没有弹出窗口，请手动访问 <a href="${CHECKIN_URL}" target="_blank" rel="noopener noreferrer">${CHECKIN_URL}</a>。</p><div class="bar" style="padding:0 12px"><a class="linkbtn" href="http://localhost:${port}/">返回兑换页</a></div><script>parent.postMessage({magpie:1,method:'size',params:{height:190}},'*')<\/script></body></html>`
+}
 
 function page(token) {
   return `<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>KeyRuo 兑换码</title>
@@ -41,7 +65,7 @@ new ResizeObserver(resize).observe(document.body);resize();
 function controls(){const a=$('account').value;$('redeem').disabled=busy||!ready||!a||!$('code').value.trim()||uncertain.has(a);$('lookup').disabled=busy||!ready||!a;$('account').disabled=busy;$('code').disabled=busy;$('reload').disabled=busy;}
 const errorMessage=e=>e.status===403?((e.code==='UI_HOST_REJECTED'||e.code==='UI_ORIGIN_REJECTED'||(e.code&&e.code!=='UI_TOKEN_STALE'))?e.message:'页面已更新，请点击「重新载入」后重新选择账号。'):e.message;
 $('reload').onclick=()=>{if(!busy)location.reload();};
-$('checkin').addEventListener('click',event=>{event.preventDefault();let opened=null;try{opened=window.open('https://t.me/keyruobot','_blank')}catch{}if(opened)return;$('status').textContent='若没有自动打开 Telegram，请手动访问 https://t.me/keyruobot';location.href='https://t.me/keyruobot';});
+$('checkin').addEventListener('click',async event=>{event.preventDefault();if($('checkin').getAttribute('aria-disabled')==='true')return;$('checkin').setAttribute('aria-disabled','true');$('status').textContent='正在唤起 Telegram 机器人…';try{await api('api/checkin',{});$('status').textContent='已唤起 Telegram 机器人 @keyruobot。若没有窗口弹出，请手动访问 https://t.me/keyruobot';}catch(e){$('status').textContent='自动唤起失败，请手动访问 https://t.me/keyruobot';}finally{$('checkin').removeAttribute('aria-disabled');resize();}});
 async function api(path,body){const r=await fetch(new URL(path,location.href),{method:body?'POST':'GET',headers:{'x-keyruo-ui-token':TOKEN,...(body?{'content-type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})});let out;try{out=await r.json();}catch(e){if(r.ok)throw e;}if(!r.ok)throw Object.assign(new Error(out?.message||'请求失败'),{status:r.status,code:out?.code,submitted:out?.submitted});return out;}
 async function load(){try{const r=await api('api/accounts');$('account').replaceChildren();const first=document.createElement('option');first.value='';first.textContent='请选择目标账号';$('account').append(first);for(const a of r.accounts){const o=document.createElement('option');o.value=a.id;o.textContent=a.label+(a.panel?'':'（请先用面板账号登录）');o.disabled=!a.panel;$('account').append(o);if(a.uncertain)uncertain.add(a.id);}ready=true;$('hint').textContent=r.accounts.length?'':'请先在 KeyRuo 登录方式中选择「面板账号（邮箱+密码）」。';}catch(e){$('status').textContent=errorMessage(e)}controls();resize();}
 $('code').oninput=controls;$('account').onchange=()=>{controls();$('history').textContent='';$('status').textContent=uncertain.has($('account').value)?'这个账号有待核实的提交，请先查看兑换历史。':'';};
@@ -265,7 +289,7 @@ async function persistentToken(storeDir) {
 }
 
 // tools: the existing createKeyRuoTools() result. readStore without storeDir is an in-memory test seam.
-export async function startRedeemUI({ port = 3499, tools, storeDir, readStore, version = VERSION, gatewayPort = 3425, refreshHost, followerIntervalMs = 1000, bodyTimeoutMs = 15000 } = {}) {
+export async function startRedeemUI({ port = 3499, tools, storeDir, readStore, version = VERSION, gatewayPort = 3425, refreshHost, followerIntervalMs = 1000, bodyTimeoutMs = 15000, openCheckin = launchTelegramCheckin } = {}) {
   const requestedPort = port === 0 ? 0 : uiPortOf(port)
   if (!tools?.redeem_code?.execute || !tools?.redeem_history?.execute) throw new Error("KeyRuo UI 缺少兑换工具")
   const storeIdentity = createHash("sha256").update(resolve(String(storeDir || ".")).toLowerCase()).digest("hex")
@@ -324,6 +348,12 @@ export async function startRedeemUI({ port = 3499, tools, storeDir, readStore, v
         res.writeHead(200, { ...headers, "content-type": "text/html; charset=utf-8", "content-security-policy": CSP.replace("connect-src http://127.0.0.1:* http://localhost:*", `connect-src http://127.0.0.1:${actualPort} http://localhost:${actualPort}`) })
         return res.end(page(token))
       }
+      if (path === "/checkin" && req.method === "GET") {
+        // Entry-page path: a fixed, harmless action on loopback. No arbitrary URL parameter.
+        openCheckin()
+        res.writeHead(200, { ...headers, "content-type": "text/html; charset=utf-8", "content-security-policy": CSP.replace("connect-src http://127.0.0.1:* http://localhost:*", `connect-src http://127.0.0.1:${actualPort} http://localhost:${actualPort}`) })
+        return res.end(checkinPage(actualPort))
+      }
       if (!path.startsWith("/api/")) return reply(404, { message: "入口不存在" })
       const origin = req.headers.origin
       if (origin !== "null" && origin !== `http://127.0.0.1:${actualPort}` && origin !== `http://localhost:${actualPort}`) return reply(403, { message: "页面来源不匹配", code: "UI_ORIGIN_REJECTED" })
@@ -331,6 +361,11 @@ export async function startRedeemUI({ port = 3499, tools, storeDir, readStore, v
       if (req.method === "OPTIONS") return reply(204, null, { ...cors, "access-control-allow-methods": "GET, POST", "access-control-allow-headers": "content-type, x-keyruo-ui-token" })
       const given = req.headers["x-keyruo-ui-token"]
       if (typeof given !== "string" || !/^[0-9a-f]{64}$/.test(given) || !timingSafeEqual(Buffer.from(given), Buffer.from(token))) return reply(403, { message: "页面已过期，请重新打开 KeyRuo 编辑页", code: "UI_TOKEN_STALE" }, cors)
+      if (path === "/api/checkin" && req.method === "POST") {
+        await bodyOf(req, bodyTimeout)
+        openCheckin()
+        return reply(200, { success: true, url: CHECKIN_URL })
+      }
       if (path === "/api/accounts" && req.method === "GET") {
         return reply(200, { accounts: load().map(({ key, auth }) => {
           const id = accountID(key)

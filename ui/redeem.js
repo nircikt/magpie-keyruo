@@ -1,18 +1,14 @@
 // A provider panel's hello deliberately has no service address in magpie 0.1.5560.
 // This desktop-only entry navigates its own iframe, retaining the provider editor.
-const CHECKIN_URL = "https://t.me/keyruobot"
-// The host iframe may be sandboxed without allow-popups: open a tab when the platform
-// allows it, otherwise navigate this panel so the click is never silently swallowed.
+// Check-in goes through the loopback service: a sandboxed panel cannot pop windows, and
+// navigating this iframe to t.me lands on a frame-banned blank page. The service launches
+// Telegram through the OS shell instead, which opens a real app window.
+let uiPort = 3499
 const checkin = document.getElementById("checkin")
 if (checkin) {
   checkin.addEventListener("click", (event) => {
     event.preventDefault()
-    let opened = null
-    try { opened = window.open(CHECKIN_URL, "_blank") } catch { opened = null }
-    if (opened) return
-    const hint = document.getElementById("checkinHint")
-    if (hint) hint.textContent = "若没有自动打开，请手动访问 " + CHECKIN_URL
-    location.href = CHECKIN_URL
+    location.replace(`http://localhost:${uiPort}/checkin`)
   })
 }
 ;(async () => {
@@ -27,6 +23,7 @@ if (checkin) {
     const raw = options?.uiPort
     const port = raw === undefined || raw === null || raw === "" ? 3499 : (typeof raw === "number" || (typeof raw === "string" && /^\d+$/.test(raw)) ? Number(raw) : NaN)
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("uiPort 必须是 1–65535 整数")
+    uiPort = port
     button.disabled = false
     button.onclick = () => {
       button.disabled = true

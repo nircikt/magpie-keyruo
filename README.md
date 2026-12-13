@@ -27,6 +27,14 @@ KeyRuo（KEY RUO / api.keyruo.com）的 magpie provider 插件：把该站点的
 - 凭据读取器抛错/宿主取消 → `kept`（取消带 `cancelled:true`），不裸抛、不废账号；body 读取限时限量（1MiB 帽）
 - 超时（默认 15s，可注入）只给 `error`，不标 `expired`
 
+## v0.3.7 更新
+
+- **修复「点了签到不跳转，卡住」**：v0.3.6 在 `window.open` 被沙箱拦下后让面板 iframe 自己导航到 `https://t.me/keyruobot`，而 Telegram 禁止被 iframe 嵌入（frame-ancestors/X-Frame-Options），面板就停在一片空白灰块上。现在签到改走本机回环服务：入口页点击导航到 `http://localhost:<uiPort>/checkin`，服务页点击 `POST /api/checkin`（带 `x-keyruo-ui-token`），由服务进程用系统 shell 唤起 `tg://resolve?domain=keyruobot`，在 Telegram 桌面客户端里直接打开机器人会话。
+- **固定目标，不接受客户端 URL**：`/checkin` 与 `/api/checkin` 只唤起写死的 `@keyruobot`，请求体里的任何 URL 字段都被忽略；`/api/checkin` 仍在 Origin + 令牌闸之后，未带令牌返回 403 且不唤起。
+- **可测的唤起点**：`startRedeemUI({ openCheckin })` 可注入替身，测试不会真的打开 Telegram。
+- **失败仍有出口**：唤起后页面提示「若没有窗口弹出，请手动访问 https://t.me/keyruobot」，`<a>` 链接保留供右键复制；签到页另有「返回兑换页」。
+- 测试：`tests/checkin-link.test.mjs` 扩到 7 例（入口页只导航 `/checkin` 且永不导航 t.me、uiPort 生效、`GET /checkin` 唤起一次、`POST /api/checkin` 无令牌 403 且忽略客户端 URL、服务页点击后停留原页）。
+
 ## v0.3.6 更新
 
 - **面板「每日签到」入口**：兑换入口页与兑换页面都加了「每日签到」链接，指向 `https://t.me/keyruobot`（`target="_blank" rel="noopener noreferrer"`）。签到本身在 Telegram 机器人内完成：打开后点机器人键盘上的「每日签到」即可（每天 +100 积分，连签 3 天起每次 +300）。
@@ -133,7 +141,7 @@ magpie provider test keyruo
 ```powershell
 node --test --test-timeout=20000 tests/*.test.mjs
 node scripts/check.mjs
-node scripts/verify-release.mjs . v0.3.6 github:nircikt/magpie-keyruo#<sha>
+node scripts/verify-release.mjs . v0.3.7 github:nircikt/magpie-keyruo#<sha>
 ```
 
 ## 逆向依据
