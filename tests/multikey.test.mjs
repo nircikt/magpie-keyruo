@@ -48,6 +48,14 @@ const reader = (fetchImpl) => createCatalogReader({
   parse: (payload) => Object.fromEntries(payload.data.map(({ id }) => [id, modelEntry({ id }, { dynamic: true })])),
 })
 
+// 真实上游现状：OpenAI 专线只收 /v1/responses（流式），anthropic 专线仍走 chat/completions。
+const sse = (text) => new Response(text, { status: 200, headers: { "content-type": "text/event-stream; charset=utf-8" } })
+const responsesStream = (model) => [
+  { type: "response.created", response: { id: "resp_fixture", model } },
+  { type: "response.output_text.delta", delta: "fixture" },
+  { type: "response.completed", response: { status: "completed", usage: { input_tokens: 1, output_tokens: 1 } } },
+].map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join("")
+
 function upstream(catalogs, { postStatus = 200, postBody = { choices: [] } } = {}) {
   const calls = []
   const fetch = async (input, init = {}) => {
@@ -60,6 +68,13 @@ function upstream(catalogs, { postStatus = 200, postBody = { choices: [] } } = {
       const data = catalogs[token]
       if (typeof data === "number") return json({ message: "fixture catalog failure" }, data)
       return json(directory(...data))
+    }
+    // OpenAI 专线：relay 会把 chat 请求翻成 /responses 并强制流式。
+    if (call.url === `${BASE}/responses`) {
+      assert.equal(call.method, "POST")
+      if (postStatus !== 200) return json(postBody, postStatus)
+      const model = JSON.parse(call.body).model
+      return sse(responsesStream(model))
     }
     assert.equal(call.url, `${BASE}/chat/completions`, "unexpected endpoint; no network fallback")
     assert.equal(call.method, "POST")

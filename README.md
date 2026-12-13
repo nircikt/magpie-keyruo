@@ -27,6 +27,18 @@ KeyRuo（KEY RUO / api.keyruo.com）的 magpie provider 插件：把该站点的
 - 凭据读取器抛错/宿主取消 → `kept`（取消带 `cancelled:true`），不裸抛、不废账号；body 读取限时限量（1MiB 帽）
 - 超时（默认 15s，可注入）只给 `error`，不标 `expired`
 
+## v0.4.0 更新
+
+**KeyRuo 停用了 `/v1/chat/completions`（OpenAI 专线）**，直接调用返回 `400 chat_completions_disabled`，要求改用 `/v1/responses`；并且只接受「交互式编程客户端」形状的请求（非流式请求一律 `400 请求被拒绝`，缺客户端标识则 `403 client_not_allowed`）。旧版本因此在面板「测试模型」和任何 chat 调用上直接报错。
+
+- 新增 `src/responses.mjs` 双向桥：chat 请求翻成 responses（system/developer → `instructions`、`tool` → `function_call_output`、`tools`/`tool_choice`/`response_format` 逐一映射、`max_tokens` → `max_output_tokens`），上游 SSE 再翻回 `chat.completion.chunk`。
+- 上游恒流式：桥统一发 `stream:true` + `store:false` + 稳定 `prompt_cache_key` + `session_id`；客户端要非流式时由桥聚合成整包 `chat.completion`（含 `usage`、`tool_calls`）。
+- 工具调用完整往返：`output_item.added` / `function_call_arguments.delta` → `tool_calls` 分片，`finish_reason: "tool_calls"`。
+- 只在命中的专线平台是 `openai` 时启用；`anthropic` 专线仍原样走 `chat/completions`。上游错误（400/403/429）原样归一，不被桥改写。
+- 修掉两个真机才暴露的坑：上游发完 `response.completed` 后连接不立刻关（等 EOF 会变成 idle 超时错误帧），以及同 chunk 内的 `response.completed` 会被预检提前返回吞掉。
+
+实测（真机，gpt-6.1-sol）：非流式 `200` 返回 `content:"hi"` + `usage`；流式 `200` 以 `finish_reason:"stop"` + `usage` + `[DONE]` 收尾；带 `tools` 的请求返回 `finish_reason:"tool_calls"` 与 `get_weather` 参数。测试 566/566。
+
 ## v0.3.13 更新
 
 - **关掉最后一个「远端页面能弹 Telegram」的口子**：0.3.11 让 `GET /checkin` 不再直接唤起，但该页自身在加载后就带令牌 `POST /api/checkin`——任何远端页面用顶层导航（`location = 'http://localhost:3499/checkin'`）把用户带过来，页面照样自动发起唤起。现在该页只在 `document.referrer` 属于本服务时自动 POST；从外部页面/直接粘贴地址进入时只显示「请从兑换页点击「每日签到」」与手动 `https://t.me/keyruobot` 链接，不唤起。测试覆盖 `https://evil.example/…`、空 referrer、异端口三种进入方式（0 次唤起）与正常路径（恰好 1 次）。

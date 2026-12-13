@@ -18,6 +18,7 @@
 import { modelOfBody } from "./keys.mjs"
 import { isAbortError, abortError } from "./abort.mjs"
 import { ApiError, asApiError, errorResponse, errorResponseOf, retryAfterSeconds, isAuthCode, isCreditCode, isModelCode, CODES } from "./errors.mjs"
+import { chatToResponses, createTranslator, aggregateChatCompletion, parseSseLines, responsesUsage, isResponsesPlatform, RESPONSES_CLIENT_HEADERS } from "./responses.mjs"
 
 // 既有实测平均 55.9s 是请求总耗时，未单独测量 TTFB，不能据此推断首字节时间。
 // 首字节超时预算默认 75s，可用 KEYRUO_TTFB_MS 调整。
@@ -425,17 +426,196 @@ async function streamWithWatchdog(res, signal, idleMs = IDLE_TIMEOUT_MS) {
   })
   return new Response(stream, { status: res.status, statusText: res.statusText, headers })
 }
-export function createRelay({ fetchImpl, getAuth, tokenOf, resolveToken, resolveModels, getHeaders = () => ({}), ttfbMs = DEFAULT_TTFB_TIMEOUT_MS, idleMs = IDLE_TIMEOUT_MS }) {
+// ── Responses API 桥 ─────────────────────────────────────────────────────────
+// KeyRuo 的 OpenAI 专线只收 /v1/responses（chat/completions 已停用，非流式请求被拒）。
+// 这里把 chat 请求翻成 responses、把 responses 的 SSE 翻回 chat.completion.chunk；
+// 非流式客户端聚合成整包 chat.completion。错误仍走同一套 errorResponse 归一。
+const MAX_BRIDGE_BYTES = 16 * 1024 * 1024
+
+function bridgeIdleError() {
+  return new ApiError(504, CODES.upstream, "上游 SSE 空闲超时")
+}
+
+// 逐事件读 responses 流；onEvent 可返回要下发的 chat 帧。首个非 created 事件用于判定错误。
+async function pumpResponses(res, { signal, idleMs, onEvent, preflight, isDone }) {
+  const reader = res.body?.getReader()
+  if (!reader) return { error: new ApiError(502, CODES.upstream, "上游没有返回可读的流") }
+  const decoder = new TextDecoder()
+  let carry = ""
+  let bytes = 0
+  let lastAt = Date.now()
+  let timer
+  const timeout = new Promise((_, reject) => {
+    timer = setInterval(() => {
+      if (Date.now() - lastAt > idleMs) reject(bridgeIdleError())
+    }, Math.max(25, Math.min(1000, Math.floor(idleMs / 4))))
+  })
+  const aborted = signal ? new Promise((_, reject) => {
+    if (signal.aborted) reject(abortError())
+    else signal.addEventListener("abort", () => reject(abortError()), { once: true })
+  }) : null
+  const racers = aborted ? [timeout, aborted] : [timeout]
+  const cancel = (reason) => { try { Promise.resolve(reader.cancel(reason)).catch(() => {}) } catch { /* already gone */ } }
+  try {
+    for (;;) {
+      const { value, done } = await Promise.race([reader.read(), ...racers])
+      if (done) {
+        const tail = parseSseLines(carry, "\n\n")
+        for (const ev of tail.events) await onEvent(ev)
+        try { reader.releaseLock() } catch { /* pending read */ }
+        return { done: true, released: true }
+      }
+      bytes += value?.byteLength ?? 0
+      if (bytes > MAX_BRIDGE_BYTES) { cancel(bridgeIdleError()); return { error: new ApiError(502, CODES.upstream, "上游响应超过 16MiB") } }
+      lastAt = Date.now()
+      const { events, carry: rest } = parseSseLines(carry, decoder.decode(value, { stream: true }))
+      carry = rest
+      let stop = false
+      for (const ev of events) {
+        const verdict = await onEvent(ev)
+        if (preflight && verdict === "stop") stop = true
+        // 上游发出 response.completed 后连接可能仍保持打开：等到 EOF 只会撞 idle 超时。
+        if (isDone?.()) stop = true
+      }
+      // 同一 chunk 里的 response.completed 必须一起吃掉：提前返回会把它永久丢掉，
+      // 下游只能等到 idle 超时，流尾既没有 finish_reason 也没有 [DONE]。
+      if (stop) {
+        try { reader.releaseLock() } catch { /* pending read */ }
+        return { done: true, released: true }
+      }
+    }
+  } catch (error) {
+    cancel(error)
+    if (isAbortError(error) || signal?.aborted) return { cancelled: true }
+    if (error instanceof ApiError) return { error }
+    return { error: transportClassOf(error) === "timeout" ? bridgeIdleError() : new ApiError(502, CODES.upstream, "上游流中断") }
+  } finally {
+    clearInterval(timer)
+  }
+}
+
+async function responsesToChatStream(res, { signal, idleMs, model }) {
+  const translator = createTranslator({ model })
+  const encoder = new TextEncoder()
+  const frames = []
+  const take = (ev) => { for (const frame of translator.event(ev)) frames.push(frame) }
+  const first = await pumpResponses(res, {
+    signal, idleMs, preflight: true,
+    onEvent: (ev) => {
+      take(ev)
+      if (translator.state.error) return "stop"
+      // 只有真正的内容帧（正文/工具调用）才结束预检：错误常在 created 之后才到。
+      return translator.state.emittedText || translator.state.toolCalls.length ? "stop" : undefined
+    },
+  })
+  if (first.cancelled) return errorResponse(499, CODES.requestCancelled, "请求已取消")
+  if (first.error) return errorResponseOf(first.error)
+  if (translator.state.error) {
+    const { code, message } = translator.state.error
+    return errorResponse(502, CODES.upstream, `上游错误：${message}`, { "x-magpie-error": "1", "x-magpie-error-code": String(code) })
+  }
+  let settled = false
+  let controllerRef
+  let reader = null
+  const stream = new ReadableStream({
+    start(controller) {
+      controllerRef = controller
+      for (const frame of frames) controller.enqueue(encoder.encode(`data: ${frame}\n\n`))
+      frames.length = 0
+      if (translator.state.done) {
+        for (const frame of translator.finish()) controller.enqueue(encoder.encode(`data: ${frame}\n\n`))
+        settled = true
+        controller.close()
+        return
+      }
+      // 继续读剩余事件（同一个 reader 由 pump 内部持有，这里换独立读取）
+      reader = res.body.getReader()
+      let carry = ""
+      let lastAt = Date.now()
+      let bytes = 0
+      const fail = (err) => {
+        if (settled) return
+        settled = true
+        clearInterval(watchdog)
+        try { controller.enqueue(encoder.encode("\n\n")) } catch { /* closed */ }
+        try { controller.enqueue(sseErrorChunk(err)) } catch { /* closed */ }
+        try { controller.close() } catch { /* closed */ }
+        try { Promise.resolve(reader.cancel(err)).catch(() => {}) } catch { /* gone */ }
+      }
+      const watchdog = setInterval(() => { if (!settled && Date.now() - lastAt > idleMs) fail(bridgeIdleError()) }, Math.max(25, Math.min(1000, Math.floor(idleMs / 4))))
+      const onAbort = () => fail(abortError())
+      signal?.addEventListener("abort", onAbort, { once: true })
+      const finalize = (flushTail) => {
+        settled = true
+        clearInterval(watchdog)
+        signal?.removeEventListener("abort", onAbort)
+        if (flushTail) {
+          const tail = parseSseLines(carry, "\n\n")
+          for (const ev of tail.events) for (const frame of translator.event(ev)) controller.enqueue(encoder.encode(`data: ${frame}\n\n`))
+        }
+        for (const frame of translator.finish()) controller.enqueue(encoder.encode(`data: ${frame}\n\n`))
+        try { controller.close() } catch { /* closed */ }
+      }
+      const run = async () => {
+        for (;;) {
+          const { value, done } = await reader.read()
+          if (settled) return
+          if (done) { finalize(true); return }
+          bytes += value?.byteLength ?? 0
+          lastAt = Date.now()
+          if (bytes > MAX_BRIDGE_BYTES) { fail(new ApiError(502, CODES.upstream, "上游响应超过 16MiB")); return }
+          const { events, carry: rest } = parseSseLines(carry, new TextDecoder().decode(value, { stream: true }))
+          carry = rest
+          for (const ev of events) {
+            for (const frame of translator.event(ev)) controller.enqueue(encoder.encode(`data: ${frame}\n\n`))
+            if (translator.state.error) { fail(new ApiError(502, CODES.upstream, translator.state.error.message)); return }
+          }
+          // 上游发完 response.completed 后连接可能不立刻关：等到 EOF 只会变成 idle 超时错误帧。
+          if (translator.state.done) {
+            finalize(false)
+            try { Promise.resolve(reader.cancel()).catch(() => {}) } catch { /* gone */ }
+            return
+          }
+        }
+      }
+      run().catch((err) => fail(err instanceof ApiError ? err : bridgeIdleError()))
+    },
+    cancel(reason) {
+      settled = true
+      try { Promise.resolve(reader?.cancel(reason)).catch(() => {}) } catch { /* gone */ }
+    },
+  })
+  const headers = new Headers({ "cache-control": "no-cache", "content-type": "text/event-stream; charset=utf-8" })
+  headers.set("x-magpie-sse", "1")
+  headers.set("access-control-expose-headers", "x-magpie-error, x-magpie-error-code, x-magpie-sse")
+  return new Response(stream, { status: 200, headers })
+}
+
+async function responsesToChatCompletion(res, { signal, idleMs, model }) {
+  const translator = createTranslator({ model })
+  const out = await pumpResponses(res, { signal, idleMs, isDone: () => translator.state.done, onEvent: (ev) => { translator.event(ev) } })
+  if (out.cancelled) return errorResponse(499, CODES.requestCancelled, "请求已取消")
+  if (out.error) return errorResponseOf(out.error)
+  if (translator.state.error) {
+    const { code, message } = translator.state.error
+    return errorResponse(502, CODES.upstream, `上游错误：${message}`, { "x-magpie-error": "1", "x-magpie-error-code": String(code) })
+  }
+  return Response.json(aggregateChatCompletion(translator, { model }))
+}
+
+export function createRelay({ fetchImpl, getAuth, tokenOf, resolveToken, resolveRoute, resolveModels, getHeaders = () => ({}), ttfbMs = DEFAULT_TTFB_TIMEOUT_MS, idleMs = IDLE_TIMEOUT_MS }) {
   const ttfbTimeoutMs = normTtfb(ttfbMs)
   const idleN = safeNumber(idleMs)
   const idleTimeoutMs = Number.isFinite(idleN) && idleN >= 1 ? Math.min(2_147_483_647, Math.floor(idleN)) : IDLE_TIMEOUT_MS
   // B1：TTFB 超时与外层取消共用一个 AbortController —— 超时会真正 abort 底层请求，
   // 第一次请求不会继续在上游跑（生成/计费）；abort 信号 promise 参与 race 保证 race 立即结束。
-  async function rawFetch(url, init, token) {
+  async function rawFetch(url, init, token, lastHeaders) {
     // 请求体已被 relay 重读为字符串重新组帧：入站谎报的 content-length / transfer-encoding /
     // hop-by-hop 头绝不原样转发上游（framing 走私 / 长度不符）。
     const headers = stripFraming(new Headers(init?.headers ?? {}))
     for (const [k, v] of Object.entries(getHeaders())) headers.set(k, v)
+    // 桥接必须覆盖掉宿主公共头里的 UA（上游按客户端白名单放行），所以最后再合并一次。
+    for (const [k, v] of Object.entries(lastHeaders ?? {})) headers.set(k, v)
     if (token) headers.set("authorization", `Bearer ${token}`)
     const outer = init?.signal
     const ctrl = new AbortController()
@@ -509,19 +689,45 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, resolveToken, resolve
         /\/(chat\/completions|completions|responses|messages)$/.test(path) && !model)
       return errorResponse(400, CODES.invalidRequest, "请求体缺少 model 字段")
     let token
-    try { token = resolveToken ? await resolveToken(auth, model, request.signal) : tokenOf(auth) }
+    let platform = ""
+    try {
+      if (resolveRoute) {
+        const route = await resolveRoute(auth, model, request.signal)
+        token = route?.token
+        platform = String(route?.platform ?? "")
+      } else token = resolveToken ? await resolveToken(auth, model, request.signal) : tokenOf(auth)
+    }
     catch (error) {
       if (isAbortError(error) || request.signal.aborted) return errorResponse(499, CODES.requestCancelled, "请求已取消")
       throw error
     }
     if (request.signal.aborted) return errorResponse(499, CODES.requestCancelled, "请求已取消")
     if (!token) return errorResponse(404, CODES.modelUnavailable, "当前账号没有该模型的可用专线 key")
-    const outbound = { method, headers: request.headers, body: bodyOut, signal: request.signal }
+    let outbound = { method, headers: request.headers, body: bodyOut, signal: request.signal }
+    let outUrl = url
+    // OpenAI 专线只收 /v1/responses：chat/completions 请求在此翻译，响应再翻回 chat 形状。
+    let bridged = false
+    let wantStream = false
+    if (isResponsesPlatform(platform) && method === "POST" && /\/chat\/completions$/.test(path)) {
+      let parsed = null
+      try { parsed = JSON.parse(typeof bodyOut === "string" ? bodyOut : BODY_DEC.decode(bodyOut)) } catch { parsed = null }
+      const converted = parsed ? chatToResponses(parsed) : null
+      if (converted) {
+        bridged = true
+        wantStream = parsed.stream === true
+        outUrl = new URL(url)
+        outUrl.pathname = path.replace(/\/chat\/completions$/, "/responses")
+        const headers = stripFraming(new Headers(request.headers))
+        headers.set("content-type", "application/json")
+        for (const [k, v] of Object.entries(RESPONSES_CLIENT_HEADERS)) headers.set(k, v)
+        outbound = { method: "POST", headers, body: JSON.stringify(converted), signal: request.signal }
+      }
+    }
 
     let res
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        res = await rawFetch(url, outbound, token)
+        res = await rawFetch(outUrl, outbound, token, bridged ? RESPONSES_CLIENT_HEADERS : undefined)
         break
       } catch (error) {
         // B1：只对 GET 的连接层失败重试一次；超时/取消/写端点绝不重试——
@@ -576,6 +782,16 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, resolveToken, resolve
       let payload
       try { payload = JSON.parse(text) } catch { payload = { message: text } }
       return errorResponseOf(asApiError(res.status, payload, { retryAfter: retryAfterSeconds(res.headers.get("retry-after")) }))
+    }
+
+    // 桥接响应：上游恒为 SSE（非流式请求会被上游拒绝），按客户端是否要流分两路翻译。
+    if (bridged) {
+      const bridgedEssence = mimeEssence(res.headers.get("content-type"))
+      if (bridgedEssence === "text/event-stream" || bridgedEssence === "text/plain" || bridgedEssence === "") {
+        return wantStream
+          ? await responsesToChatStream(res, { signal: request.signal, idleMs: idleTimeoutMs, model })
+          : await responsesToChatCompletion(res, { signal: request.signal, idleMs: idleTimeoutMs, model })
+      }
     }
 
     // B2：200 按【响应】content-type 的 MIME essence 分路，不由请求体 stream 标志决定，

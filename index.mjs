@@ -116,6 +116,17 @@ export const KeyRuoPlugin = async (input, options) => {
       const { owners } = await catalog.readMany(records, { signal })
       return chooseKey(records, model, owners.get(model))
     },
+    // 与 resolveToken 同一套选路，但把命中的专线平台一并带出：
+    // OpenAI 专线已经停用 chat/completions，relay 据此把请求翻成 /v1/responses。
+    resolveRoute: async (auth, model, signal) => {
+      const records = await resolveKeys(auth, { signal })
+      if (!records.length) return { token: "", platform: "" }
+      if (records.length === 1 && !records[0].platform) return { token: records[0].key, platform: "" }
+      const { owners } = await catalog.readMany(records, { signal })
+      const token = chooseKey(records, model, owners.get(model))
+      const record = records.find((r) => r.key === token)
+      return { token, platform: String(record?.platform ?? "") }
+    },
     ttfbMs: options?.ttfbMs,
     getHeaders: () => ({ "user-agent": USER_AGENT }),
   })
