@@ -17,6 +17,24 @@ const MAX_BODY = 8192
 // loopback service instead, via the OS shell, so Telegram opens as a real app window.
 const CHECKIN_URL = "https://t.me/keyruobot"
 const CHECKIN_DEEPLINK = "tg://resolve?domain=keyruobot"
+// tg: opens the chat in Telegram's existing window, which may stay minimized or behind
+// the provider panel. Restore and foreground that window after the protocol handoff.
+function focusTelegramWindow() {
+  if (process.platform !== "win32") return
+  const script = [
+    '$p=Get-Process Telegram -ErrorAction SilentlyContinue|Where-Object {$_.MainWindowHandle -ne 0}|Select-Object -First 1',
+    "if(-not $p){exit 0}",
+    'Add-Type -Namespace Kr -Name W -MemberDefinition \'[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h,int c); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h); [DllImport("user32.dll")] public static extern void keybd_event(byte k,byte s,int f,int e);\'',
+    "[Kr.W]::keybd_event(18,0,0,0);[Kr.W]::keybd_event(18,0,2,0)",
+    "[Kr.W]::ShowWindow($p.MainWindowHandle,9)|Out-Null",
+    "[Kr.W]::SetForegroundWindow($p.MainWindowHandle)|Out-Null",
+  ].join(";")
+  try {
+    const child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script], { detached: true, stdio: "ignore" })
+    child.once("error", () => {})
+    child.unref()
+  } catch { /* best effort: manual https fallback stays visible in the UI */ }
+}
 function launchTelegramCheckin() {
   const fire = (target) => {
     const child = process.platform === "win32"
@@ -28,6 +46,10 @@ function launchTelegramCheckin() {
     child.unref()
   }
   fire(CHECKIN_DEEPLINK)
+  for (const delay of [800, 2200, 5000]) {
+    const timer = setTimeout(focusTelegramWindow, delay)
+    if (typeof timer.unref === "function") timer.unref()
+  }
   // No tg: handler means nothing opens; the UI always shows the https address as a manual fallback.
   return true
 }

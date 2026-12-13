@@ -27,6 +27,12 @@ KeyRuo（KEY RUO / api.keyruo.com）的 magpie provider 插件：把该站点的
 - 凭据读取器抛错/宿主取消 → `kept`（取消带 `cancelled:true`），不裸抛、不废账号；body 读取限时限量（1MiB 帽）
 - 超时（默认 15s，可注入）只给 `error`，不标 `expired`
 
+## v0.3.8 更新
+
+- **修复「签到已唤起但 Telegram 窗口没弹出来」**：`tg://resolve?domain=keyruobot` 实际已让 Telegram 切到 @keyruobot 会话（真机窗口标题从 `TelegramDesktop` 变成 `keyruo – (579818)`），但该窗口处于最小化/后台时不会自动到前台。v0.3.8 在唤起深链后 800/2200/5000ms 三次尝试恢复并置前 Telegram 主窗口（Windows 用隐藏 PowerShell 调 `ShowWindow(SW_RESTORE)` + `SetForegroundWindow`），macOS/Linux 保持系统自身行为。
+- 置前是 best-effort：无 Telegram 窗口/置前被系统拒绝时，签到页仍显示手动访问 `https://t.me/keyruobot` 的链接与「返回兑换页」。
+- 测试与行为不变：`GET /checkin`、`POST /api/checkin` 的令牌闸与注入 `openCheckin` 接口照旧。
+
 ## v0.3.7 更新
 
 - **修复「点了签到不跳转，卡住」**：v0.3.6 在 `window.open` 被沙箱拦下后让面板 iframe 自己导航到 `https://t.me/keyruobot`，而 Telegram 禁止被 iframe 嵌入（frame-ancestors/X-Frame-Options），面板就停在一片空白灰块上。现在签到改走本机回环服务：入口页点击导航到 `http://localhost:<uiPort>/checkin`，服务页点击 `POST /api/checkin`（带 `x-keyruo-ui-token`），由服务进程用系统 shell 唤起 `tg://resolve?domain=keyruobot`，在 Telegram 桌面客户端里直接打开机器人会话。
