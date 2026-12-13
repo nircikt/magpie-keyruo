@@ -27,6 +27,10 @@ KeyRuo（KEY RUO / api.keyruo.com）的 magpie provider 插件：把该站点的
 - 凭据读取器抛错/宿主取消 → `kept`（取消带 `cancelled:true`），不裸抛、不废账号；body 读取限时限量（1MiB 帽）
 - 超时（默认 15s，可注入）只给 `error`，不标 `expired`
 
+## v0.3.12 更新
+
+- **修掉 0.3.11 引入的假告警**：令牌文件权限检查在 Windows 上每次都报 `KeyRuoUIWarning: 兑换页面令牌文件在当前平台可被其他用户读取（0600 未生效）`——Windows 的 POSIX mode 位是合成值（普通文件读作 `0o666`），实际由 NTFS ACL 管权限，位测试必然假阳。现只在非 Windows 平台做该检查（`warnTokenMode` 可注入平台，测试覆盖 Windows 静默 / POSIX 告警两条路径）。
+
 ## v0.3.11 更新
 
 全面自检（3 路审计 + 复现脚本，P1 3 项 / P2 11 项）后的修复版。核心一条：0.3.10 的置前脚本**在冷启动时直接放弃**。

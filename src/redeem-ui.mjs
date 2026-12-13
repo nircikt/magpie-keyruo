@@ -287,7 +287,10 @@ function submissionJournal(storeDir, inMemory) {
 const fallbackTokens = new Map()
 const tokenModeWarned = new Set()
 // Same honest warning as panel-store/key-directory: 0600 does not hold on every platform.
-function warnTokenMode(path) {
+// Windows synthesizes POSIX mode bits (a normal file reads as 0o666) and enforces NTFS ACLs
+// instead, so the bit test there reports a false positive on every load — skip it.
+export function warnTokenMode(path, platform = process.platform) {
+  if (platform === "win32") return
   try {
     if ((statSync(path).mode & 0o077) && !tokenModeWarned.has(path)) {
       tokenModeWarned.add(path)

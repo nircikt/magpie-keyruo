@@ -4,12 +4,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:net'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   startRedeemUI, createCheckinLauncher, buildFocusCommand,
-  pendingFocusCount, cancelPendingFocus, activeServiceCount,
+  pendingFocusCount, cancelPendingFocus, activeServiceCount, warnTokenMode,
 } from '../src/redeem-ui.mjs'
 import { KeyRuoPlugin } from '../index.mjs'
 for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'DUCKAI_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'duckai_proxy']) delete process.env[k]
@@ -200,6 +200,25 @@ test('A6-L9 the factory keeps a close handle for the loopback service', { timeou
   await plugin._internal.closeUI()
   await assert.rejects(fetch(`http://127.0.0.1:${port}/health`))
   await plugin._internal.closeUI() // idempotent
+})
+
+test('A6-L11 the token-mode warning never fires on Windows (POSIX bits are synthesized)', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'keyruo-a6-tokenmode-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const file = join(dir, 'keyruo-ui-token.json')
+  writeFileSync(file, '{"token":"x"}', { mode: 0o666 })
+  const warnings = []
+  const onWarning = (w) => { if (w.name === 'KeyRuoUIWarning') warnings.push(w.message) }
+  process.on('warning', onWarning)
+  try {
+    warnTokenMode(file, 'win32')
+    warnTokenMode(file, 'linux')
+    await new Promise((r) => setTimeout(r, 30))
+    assert.equal(warnings.length, 1, 'only the POSIX platform warns')
+    assert.match(warnings[0], /keyruo-ui-token\.json/)
+  } finally {
+    process.off('warning', onWarning)
+  }
 })
 
 test('A6-L10 catalog diagnostics reach the host log with credentials redacted', { timeout: 20000 }, async () => {
