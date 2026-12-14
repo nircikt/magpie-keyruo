@@ -80,7 +80,7 @@ test("兑换成功：余额 delta / activity 白名单 / code 脱敏 / 可 JSON 
     if (kind === "redeem") return jsonRes(okEnvelope({ type: "balance", value: 5, balance_delta: 5, code: FULL_CODE }))
     throw new Error(`unexpected ${kind}`)
   }
-  const out = await (await mkHooks(fetchImpl)).tool.redeem_code.execute({ code: FULL_CODE }, {})
+  const out = await (await mkHooks(fetchImpl))._internal.tools.redeem_code.execute({ code: FULL_CODE }, {})
 
   assert.equal(out.success, true)
   assert.equal(out.balance_before, 10)
@@ -110,7 +110,7 @@ test("并发兑换：concurrency before/after/delta 正确", async () => {
     if (kind === "redeem") return jsonRes(okEnvelope({ type: "concurrency", value: 1, concurrency_delta: 1 }))
     throw new Error("unexpected")
   }
-  const out = await (await mkHooks(fetchImpl)).tool.redeem_code.execute({ code: FULL_CODE }, {})
+  const out = await (await mkHooks(fetchImpl))._internal.tools.redeem_code.execute({ code: FULL_CODE }, {})
   assert.equal(out.success, true)
   assert.equal(out.concurrency_before, 1)
   assert.equal(out.concurrency_after, 2)
@@ -124,7 +124,7 @@ test("重复兑换：409 REDEEM_CODE_USED -> USED，不重试，结果不带完�
     if (kind === "redeem") return jsonRes({ code: 409, message: `code ${FULL_CODE} already used`, reason: "REDEEM_CODE_USED" }, 409)
     throw new Error("unexpected")
   }
-  const out = await (await mkHooks(fetchImpl)).tool.redeem_code.execute({ code: FULL_CODE }, {})
+  const out = await (await mkHooks(fetchImpl))._internal.tools.redeem_code.execute({ code: FULL_CODE }, {})
   assert.equal(out.success, false)
   assert.equal(out.error_category, "USED")
   assert.equal(out.code, "REDEEM_CODE_USED")
@@ -147,7 +147,7 @@ test("无效码本地拒：全空白 / 控制字符 / 超长 / sk-令牌形态 -
     [`eyJ${"a".repeat(10)}.${"b".repeat(10)}.sig`, "INVALID_CODE_TOKEN_SHAPE"],
   ]
   for (const [code, want] of cases) {
-    const out = await hooks.tool.redeem_code.execute({ code }, {})
+    const out = await hooks._internal.tools.redeem_code.execute({ code }, {})
     assert.equal(out.success, false, code)
     assert.equal(out.error_category, "INVALID", code)
     assert.equal(out.code, want, code)
@@ -164,7 +164,7 @@ test("NOT_FOUND：404 REDEEM_CODE_NOT_FOUND", async () => {
     if (kind === "redeem") return jsonRes({ code: 404, message: "not found", reason: "REDEEM_CODE_NOT_FOUND" }, 404)
     throw new Error("unexpected")
   }
-  const out = await (await mkHooks(fetchImpl)).tool.redeem_code.execute({ code: FULL_CODE }, {})
+  const out = await (await mkHooks(fetchImpl))._internal.tools.redeem_code.execute({ code: FULL_CODE }, {})
   assert.equal(out.error_category, "NOT_FOUND")
   assert.equal(out.http_status, 404)
   assert.equal(out.fatal, undefined)
@@ -182,7 +182,7 @@ test("code 原样发送：不 trim、不改大小写", async () => {
     throw new Error("unexpected")
   }
   const raw = "  AbC-123-xYz  "
-  const out = await (await mkHooks(fetchImpl)).tool.redeem_code.execute({ code: raw }, {})
+  const out = await (await mkHooks(fetchImpl))._internal.tools.redeem_code.execute({ code: raw }, {})
   assert.equal(out.success, true)
   assert.equal(sent.code, raw, "兑换码被 trim 或改大小写")
 })
@@ -207,7 +207,7 @@ test("TOKEN_EXPIRED：刷新一次并重发一次 POST（401 表示未执行）"
     }
     throw new Error("unexpected")
   }
-  const out = await (await mkHooks(fetchImpl)).tool.redeem_code.execute({ code: FULL_CODE }, {})
+  const out = await (await mkHooks(fetchImpl))._internal.tools.redeem_code.execute({ code: FULL_CODE }, {})
   assert.equal(out.success, true)
   assert.equal(redeemCount, 2, "刷新后必须重发一次且只一次")
   assert.equal(refreshCount, 1)
@@ -234,7 +234,7 @@ test("INVALID_TOKEN / 裸 401：也刷新一次，刷新后成功", async () => 
       }
       throw new Error("unexpected")
     }
-    const out = await (await mkHooks(fetchImpl)).tool.redeem_code.execute({ code: FULL_CODE }, {})
+    const out = await (await mkHooks(fetchImpl))._internal.tools.redeem_code.execute({ code: FULL_CODE }, {})
     assert.equal(out.success, true, `first=${first}`)
     assert.equal(refreshCount, 1)
     assert.equal(out.refreshed, true)
@@ -249,7 +249,7 @@ test("刷新后仍 401：fatal（不再无限重试）", async () => {
     if (kind === "redeem") return jsonRes({ code: "INVALID_TOKEN", message: "nope" }, 401)
     throw new Error("unexpected")
   }
-  const out = await (await mkHooks(fetchImpl)).tool.redeem_code.execute({ code: FULL_CODE }, {})
+  const out = await (await mkHooks(fetchImpl))._internal.tools.redeem_code.execute({ code: FULL_CODE }, {})
   assert.equal(out.success, false)
   assert.equal(out.error_category, "AUTH")
   assert.equal(out.fatal, true)
@@ -265,7 +265,7 @@ test("SESSION_BINDING_MISMATCH：fatal，不刷新", async () => {
     if (kind === "redeem") return jsonRes({ code: "SESSION_BINDING_MISMATCH", message: "binding mismatch" }, 401)
     throw new Error("unexpected")
   }
-  const out = await (await mkHooks(fetchImpl)).tool.redeem_code.execute({ code: FULL_CODE }, {})
+  const out = await (await mkHooks(fetchImpl))._internal.tools.redeem_code.execute({ code: FULL_CODE }, {})
   assert.equal(out.success, false)
   assert.equal(out.error_category, "AUTH")
   assert.equal(out.fatal, true)
@@ -293,8 +293,8 @@ test("并发刷新去重：两个兑换同时 401，只刷新一次", async () =
   }
   const hooks = await mkHooks(fetchImpl)
   const [a, b] = await Promise.all([
-    hooks.tool.redeem_code.execute({ code: FULL_CODE }, {}),
-    hooks.tool.redeem_code.execute({ code: FULL_CODE }, {}),
+    hooks._internal.tools.redeem_code.execute({ code: FULL_CODE }, {}),
+    hooks._internal.tools.redeem_code.execute({ code: FULL_CODE }, {}),
   ])
   assert.equal(a.success, true)
   assert.equal(b.success, true)
@@ -374,7 +374,7 @@ test("带前导空白的 sk/Bearer/JWT 形态零网络", async () => {
   let calls = 0
   const hooks = await mkHooks(async () => { calls++; return jsonRes(okEnvelope({ ok: 1 })) })
   for (const code of ["  sk-" + "a".repeat(24), "  Bearer abc", "  eyJ" + "a".repeat(12) + ".payload.sig"]) {
-    const out = await hooks.tool.redeem_code.execute({ code }, {})
+    const out = await hooks._internal.tools.redeem_code.execute({ code }, {})
     assert.equal(out.code, "INVALID_CODE_TOKEN_SHAPE")
   }
   assert.equal(calls, 0)
@@ -475,7 +475,7 @@ test("NETWORK 超时：ambiguous + do_not_retry + timed_out，绝不重发 POST"
     if (kind === "redeem") { redeemCount++; return hangUntilAbort(init) }
     throw new Error("unexpected")
   }
-  const out = await (await mkHooks(fetchImpl, { panelTimeoutMs: 60 })).tool.redeem_code.execute({ code: FULL_CODE }, {})
+  const out = await (await mkHooks(fetchImpl, { panelTimeoutMs: 60 }))._internal.tools.redeem_code.execute({ code: FULL_CODE }, {})
   assert.equal(out.success, false)
   assert.equal(out.error_category, "NETWORK")
   assert.equal(out.timed_out, true)
@@ -489,7 +489,7 @@ test("发出前 abort：cancelled，零网络", async () => {
   const hooks = await mkHooks(async () => { calls++; return jsonRes(okEnvelope({ ok: 1 })) })
   const ctrl = new AbortController()
   ctrl.abort()
-  const out = await hooks.tool.redeem_code.execute({ code: FULL_CODE }, { abort: ctrl.signal })
+  const out = await hooks._internal.tools.redeem_code.execute({ code: FULL_CODE }, { abort: ctrl.signal })
   assert.equal(out.success, false)
   assert.equal(out.cancelled, true)
   assert.equal(calls, 0)
@@ -506,7 +506,7 @@ test("POST 发出后 abort：ambiguous + do_not_retry + 提示查 redeem_history
     }
     throw new Error("unexpected")
   }
-  const out = await (await mkHooks(fetchImpl)).tool.redeem_code.execute({ code: FULL_CODE }, { abort: ctrl.signal })
+  const out = await (await mkHooks(fetchImpl))._internal.tools.redeem_code.execute({ code: FULL_CODE }, { abort: ctrl.signal })
   assert.equal(out.success, false)
   assert.equal(out.cancelled, undefined, "发出后取消不是安全取消")
   assert.equal(out.ambiguous, true)
@@ -528,7 +528,7 @@ test("脱敏：服务端 message/notes 回显整码也换成 mask", async () => 
     }
     throw new Error("unexpected")
   }
-  const out = await (await mkHooks(fetchImpl)).tool.redeem_code.execute({ code: FULL_CODE }, {})
+  const out = await (await mkHooks(fetchImpl))._internal.tools.redeem_code.execute({ code: FULL_CODE }, {})
   assert.equal(out.success, true)
   assert.ok(!JSON.stringify(out).includes(FULL_CODE))
   assert.match(out.message, /\*\*\*/)
@@ -549,7 +549,7 @@ test("短码全遮：<=8 字符不保留任何原字符", async () => {
     if (kind === "redeem") return jsonRes(okEnvelope({ type: "balance", value: 1 }))
     throw new Error("unexpected")
   }
-  const out = await (await mkHooks(fetchImpl)).tool.redeem_code.execute({ code: short }, {})
+  const out = await (await mkHooks(fetchImpl))._internal.tools.redeem_code.execute({ code: short }, {})
   assert.equal(out.success, true)
   assert.equal(out.redeemed_code_masked, "******")
   assert.ok(!out.redeemed_code_masked.includes("A"))
@@ -566,7 +566,7 @@ test("HTML 壳页：SERVER + ambiguous（POST 不重提，retryable false）", a
     }
     throw new Error("unexpected")
   }
-  const out = await (await mkHooks(fetchImpl)).tool.redeem_code.execute({ code: FULL_CODE }, {})
+  const out = await (await mkHooks(fetchImpl))._internal.tools.redeem_code.execute({ code: FULL_CODE }, {})
   assert.equal(out.success, false)
   assert.equal(out.error_category, "SERVER")
   assert.equal(out.code, "PANEL_HTML_SHELL")
@@ -582,7 +582,7 @@ test("LOCKED：ambiguous + do_not_retry + retry_after_sec=10，提示先查历�
     if (kind === "redeem") return jsonRes({ code: 409, message: "locked", reason: "REDEEM_CODE_LOCKED" }, 409)
     throw new Error("unexpected")
   }
-  const out = await (await mkHooks(fetchImpl)).tool.redeem_code.execute({ code: FULL_CODE }, {})
+  const out = await (await mkHooks(fetchImpl))._internal.tools.redeem_code.execute({ code: FULL_CODE }, {})
   assert.equal(out.error_category, "RATE")
   assert.equal(out.retry_after_sec, 10)
   assert.equal(out.ambiguous, true)
@@ -597,7 +597,7 @@ test("200 空 body：不得假成功（PANEL_BAD_BODY + POST 歧义）", async (
     if (kind === "redeem") return new Response("", { status: 200, headers: { "content-type": "application/json" } })
     throw new Error("unexpected")
   }
-  const out = await (await mkHooks(fetchImpl)).tool.redeem_code.execute({ code: FULL_CODE }, {})
+  const out = await (await mkHooks(fetchImpl))._internal.tools.redeem_code.execute({ code: FULL_CODE }, {})
   assert.equal(out.success, false)
   assert.equal(out.code, "PANEL_BAD_BODY")
   assert.equal(out.ambiguous, true)
@@ -611,7 +611,7 @@ test("200 非 JSON text：不得假成功", async () => {
     if (kind === "redeem") return new Response("OK", { status: 200, headers: { "content-type": "text/plain" } })
     throw new Error("unexpected")
   }
-  const out = await (await mkHooks(fetchImpl)).tool.redeem_code.execute({ code: FULL_CODE }, {})
+  const out = await (await mkHooks(fetchImpl))._internal.tools.redeem_code.execute({ code: FULL_CODE }, {})
   assert.equal(out.success, false)
   assert.equal(out.error_category, "SERVER")
   assert.equal(out.code, "PANEL_BAD_BODY")
@@ -624,7 +624,7 @@ test("200 success:false：不得假成功（且明确拒绝不算歧义）", asy
     if (kind === "redeem") return jsonRes({ success: false, message: "rejected by risk control" })
     throw new Error("unexpected")
   }
-  const out = await (await mkHooks(fetchImpl)).tool.redeem_code.execute({ code: FULL_CODE }, {})
+  const out = await (await mkHooks(fetchImpl))._internal.tools.redeem_code.execute({ code: FULL_CODE }, {})
   assert.equal(out.success, false)
   assert.equal(out.code, "ENVELOPE_REJECTED")
   assert.equal(out.retryable, false)
@@ -639,7 +639,7 @@ test("200 数字业务码升格：500 -> SERVER 歧义，429 -> RATE，401 -> AU
       if (kind === "redeem") return jsonRes(body)
       throw new Error("unexpected")
     }
-    return (await mkHooks(fetchImpl)).tool.redeem_code.execute({ code: FULL_CODE }, {})
+    return (await mkHooks(fetchImpl))._internal.tools.redeem_code.execute({ code: FULL_CODE }, {})
   }
   const s500 = await run({ code: 500, message: "boom" })
   assert.equal(s500.error_category, "SERVER")
@@ -683,7 +683,7 @@ test("响应体超限：PANEL_RESPONSE_TOO_LARGE（POST 歧义）", async () => 
     if (kind === "redeem") return new Response(huge, { status: 200, headers: { "content-type": "application/json" } })
     throw new Error("unexpected")
   }
-  const out = await (await mkHooks(fetchImpl)).tool.redeem_code.execute({ code: FULL_CODE }, {})
+  const out = await (await mkHooks(fetchImpl))._internal.tools.redeem_code.execute({ code: FULL_CODE }, {})
   assert.equal(out.success, false)
   assert.equal(out.code, "PANEL_RESPONSE_TOO_LARGE")
   assert.equal(out.ambiguous, true)
@@ -774,7 +774,7 @@ test("degraded 快照：me 失败时余额为 null + degraded + errors，绝不�
     if (kind === "redeem") return jsonRes(okEnvelope({ type: "balance", value: 5 }))
     throw new Error("unexpected")
   }
-  const out = await (await mkHooks(fetchImpl)).tool.redeem_code.execute({ code: FULL_CODE }, {})
+  const out = await (await mkHooks(fetchImpl))._internal.tools.redeem_code.execute({ code: FULL_CODE }, {})
   assert.equal(out.success, true)
   assert.equal(out.balance_before, null)
   assert.equal(out.balance_after, null)
@@ -784,21 +784,18 @@ test("degraded 快照：me 失败时余额为 null + degraded + errors，绝不�
   assert.ok(!JSON.stringify(out).includes('"balance_before":0'))
 })
 
-test("tool schema：名字 / description / JSON Schema / 必填 / 边界", async () => {
+test("不再注册 tool 钩子：兑换实现只在 _internal.tools，供回环面板调用", async () => {
   const hooks = await mkHooks(async () => jsonRes(okEnvelope({ ok: 1 })))
-  assert.ok(hooks.tool && typeof hooks.tool === "object", "缺少 tool 钩子")
-  for (const name of Object.keys(hooks.tool)) {
-    assert.match(name, /^[A-Za-z0-9_-]{1,48}$/)
-    assert.equal(typeof hooks.tool[name].execute, "function")
-    assert.ok(hooks.tool[name].description)
-    assert.equal(hooks.tool[name].args.type, "object")
-    assert.equal(hooks.tool[name].args.additionalProperties, false)
+  assert.equal(hooks.tool, undefined, "hooks.tool 必须不存在")
+  assert.equal("tool" in hooks, false, "不声明 tool 钩子，宿主就不会注入工具面")
+  const tools = hooks._internal?.tools
+  assert.ok(tools && typeof tools === "object", "兑换实现仍要在 _internal.tools 里给面板用")
+  for (const name of ["redeem_code", "redeem_history"]) {
+    assert.equal(typeof tools[name]?.execute, "function", `${name} 缺 execute`)
   }
-  assert.deepEqual(hooks.tool.redeem_code.args.required, ["code"])
-  assert.equal(hooks.tool.redeem_code.args.properties.code.type, "string")
-  assert.equal(hooks.tool.redeem_history.args.properties.limit.minimum, 1)
-  assert.equal(hooks.tool.redeem_history.args.properties.limit.maximum, 20)
-  assert.ok(!hooks.tool.redeem_code.description.includes("sk 可以兑换"), "描述必须说明 sk 不能兑换")
+  // 面板直接调 execute，schema 里的 args/description 不再影响任何注入面
+  assert.deepEqual(tools.redeem_code.args.required, ["code"])
+  assert.equal(tools.redeem_history.args.properties.limit.maximum, 20)
 })
 
 test("面板登录（password prompt 提交）：成功写 metadata.panelToken/Refresh/ExpiresAt/Ua，密码不落结果", async () => {
@@ -857,7 +854,7 @@ test("面板登录：没有可用 sk key / 只有脱敏 key -> failed 明确提�
 
 test("无面板凭据：AUTH + 登录提示（sk key 不能兑换）", async () => {
   const hooks = await KeyRuoPlugin({ client: {} }, { fetch: async () => jsonRes(okEnvelope({ ok: 1 })), readStore: () => ({ keyruo: { type: "api", key: "sk-" + "z".repeat(24) } }) })
-  const out = await hooks.tool.redeem_code.execute({ code: FULL_CODE }, {})
+  const out = await hooks._internal.tools.redeem_code.execute({ code: FULL_CODE }, {})
   assert.equal(out.success, false)
   assert.equal(out.error_category, "AUTH")
   assert.equal(out.code, "PANEL_SIGN_IN_REQUIRED")
@@ -907,7 +904,7 @@ test("redeem_history：脱敏 + limit 夹到 1..20 + null/空串回默认 10 + �
     throw new Error("unexpected")
   }
   const hooks = await mkHooks(fetchImpl)
-  const out = await hooks.tool.redeem_history.execute({ limit: 99 }, {})
+  const out = await hooks._internal.tools.redeem_history.execute({ limit: 99 }, {})
   assert.equal(out.success, true)
   assert.equal(out.limit, 20)
   assert.match(seenUrls[0], /page=1/)
@@ -921,8 +918,8 @@ test("redeem_history：脱敏 + limit 夹到 1..20 + null/空串回默认 10 + �
   assert.ok(!JSON.stringify(out).includes("[object Object]"))
   assert.deepEqual(JSON.parse(JSON.stringify(out)), out)
 
-  await hooks.tool.redeem_history.execute({ limit: null }, {})
-  await hooks.tool.redeem_history.execute({ limit: "" }, {})
+  await hooks._internal.tools.redeem_history.execute({ limit: null }, {})
+  await hooks._internal.tools.redeem_history.execute({ limit: "" }, {})
   assert.match(seenUrls[1], /page_size=10/)
   assert.match(seenUrls[2], /page_size=10/)
 })
@@ -940,7 +937,7 @@ test("redeem_history：TOKEN_EXPIRED 刷新一次后重查", async () => {
     }
     throw new Error("unexpected")
   }
-  const out = await (await mkHooks(fetchImpl)).tool.redeem_history.execute({ limit: 5 }, {})
+  const out = await (await mkHooks(fetchImpl))._internal.tools.redeem_history.execute({ limit: 5 }, {})
   assert.equal(out.success, true)
   assert.equal(historyCount, 2)
   assert.equal(refreshCount, 1)

@@ -424,12 +424,11 @@ export const KeyRuoPlugin = async (input, options) => {
       },
     },
 
-    // tool 钩子：加进插件本身——同一工厂返回值里 tool 与 provider 并列（不建独立 tools 插件包，也不多导出函数）
-    // redeem_code（非幂等，ambiguous 不重提）/ redeem_history（只读，脱敏）。
-    tool: tools,
-
+    // 不再注册 tool 钩子：宿主不会往每轮请求里注入工具面，智能体侧也看不到 redeem_code/redeem_history。
+    // 兑换实现仍在本进程内，只由回环兑换面板（/api/redeem、/api/history）调用；测试从 _internal.tools 取。
     _internal: {
       PROVIDER, BASE, PANEL_BASE, VERSION, uiError,
+      tools,
       modelsForConfig, modelsForProvider,
       maskCode, scrubCode, classifyPanelError,
       // The host has no unload hook for this factory; expose the listener handle so a reload

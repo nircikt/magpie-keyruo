@@ -7,7 +7,7 @@ KeyRuo（KEY RUO / api.keyruo.com）的 magpie provider 插件：把该站点的
 - 显示名：KeyRuo
 - 登录：两种方式
   1. **API key**：在 KeyRuo 控制台创建 API key，粘贴为 `Bearer` key（静态 key，插件不暴露 `auth.refresh`）。
-  2. **面板账号（邮箱+密码）**：`POST https://keyruo.com/api/v1/auth/login` 取面板 JWT，再 `GET /api/v1/keys` 读取全部 active 的 sk key 与专线分组，第一把作为主 key，完整列表存入 `metadata.apiKeys`；面板 JWT 与固定 UA 存进凭据 `metadata.panelToken/panelRefresh/panelExpiresAt/panelUa`，供兑换工具使用。密码只在登录请求里出现一次，不写入元数据/日志。若登录成功但取不到 sk key，登录直接失败并提示「面板登录成功但未找到 sk API key」。
+  2. **面板账号（邮箱+密码）**：`POST https://keyruo.com/api/v1/auth/login` 取面板 JWT，再 `GET /api/v1/keys` 读取全部 active 的 sk key 与专线分组，第一把作为主 key，完整列表存入 `metadata.apiKeys`；面板 JWT 与固定 UA 存进凭据 `metadata.panelToken/panelRefresh/panelExpiresAt/panelUa`，供兑换面板使用。密码只在登录请求里出现一次，不写入元数据/日志。若登录成功但取不到 sk key，登录直接失败并提示「面板登录成功但未找到 sk API key」。
 - 面板域名：`https://keyruo.com`（面板 API）；`api.keyruo.com` 的 sk key 不能兑换兑换码（实测 401 `INVALID_TOKEN`）。
 - 模型目录：逐把分组 key 并发请求 `/v1/models` 并取并集，保留真实上游 id；模型名优先取 `display_name`（去空白）→ `name` → 静态兜底。聊天按目录实测归属选 key，目录临时失败时按面板平台兜底，不把 Claude key 误用于 GPT。**同一模型 id 出现在多个分组时确定性地归第一把 key（其倍率生效）——这是有意设计，不是 bug。**旧面板账号自动补读 keys，并只读采纳同登录代际的已轮换面板会话；首次升级时若原会话和轮换会话均已过期且没有快照，需要重新面板登录；读取成功后在配置目录保存 `keyruo-keys-acct-<账号哈希>.json` 凭据快照（每账号一个稳定文件，登录代际写在文件内，重新登录原子覆盖不留孤儿；本账号旧代际命名的快照与已删除账号的快照会被尽力清理），JWT 过期仍可用已获取的 API keys；不改宿主凭据文件。快照含凭据，按凭据文件管理，不分享。宿主取消信号全链穿透：取消的请求不发上游包、已在途的共享目录请求不被单个调用方取消毒化；补全类端点缺 `model` 字段返回 400（不是 404）。
 - 直连诊断（2026-12-13）：GPT 专线返回 `gpt-6.1-sol`，聊天 HTTP 200；Claude Haiku 5.5 / Opus 5.5 的直连聊天均 HTTP 503 `No available accounts`。目录可见不代表上游账号池可用，插件如实保留 503，不自动重发 POST。
@@ -26,6 +26,10 @@ KeyRuo（KEY RUO / api.keyruo.com）的 magpie provider 插件：把该站点的
 - 200 失败信封（`success:false` / `ok:false` / 字符串或对象 `error` / 非成功业务码）与 relay 同口径归一为 error，不伪装余额卡片
 - 凭据读取器抛错/宿主取消 → `kept`（取消带 `cancelled:true`），不裸抛、不废账号；body 读取限时限量（1MiB 帽）
 - 超时（默认 15s，可注入）只给 `error`，不标 `expired`
+
+## v0.4.4 更新
+
+精简掉 MCP 工具面：插件不再在工厂返回值里声明 `tool` 钩子，宿主不会往每轮请求注入 `redeem_code` / `redeem_history` 的工具定义，智能体侧也看不到 `magpie-keyruo_*` 工具。兑换能力没有减少——`src/tools.mjs` 的实现原样保留，只由回环兑换面板（`POST /api/redeem`、`GET /api/history`）调用，测试改从 `_internal.tools` 取；`scripts/check.mjs` 把「必须有 tool 钩子」换成「必须没有 tool 钩子 + 面板要用的实现仍在」，`tests/redeem.test.mjs`、`tests/ui-integration.test.mjs` 同步改成反向断言，删除已无对象的通用工具 schema 测试（`tests/tools.test.mjs` 与 `tests/fixtures/sample-tool.mjs`）。
 
 ## v0.4.3 更新
 
@@ -220,20 +224,20 @@ KeyRuo（KEY RUO / api.keyruo.com）的 magpie provider 插件：把该站点的
 - **签到的已知限制**：① 系统里没有 `tg:` 协议处理程序（未装 Telegram 桌面版）时不会打开任何窗口，页面始终显示手动地址 `https://t.me/keyruobot`；② 置前是 best-effort——若点击后你已经切到别的应用，worker 不会把焦点抢回来（这是有意的）；③ 托盘态依赖 ShellExecute 二次唤起，某些 Telegram 版本仍会只闪一下任务栏。
 - 提交前在插件自有 `keyruo-ui-submissions/` 中原子记录账号/代码组合的 SHA-256 指纹。记录不含原码、凭据或上游文案；成功与待核实记录跨热重载保留，不按时间自动解锁。明确失败才释放；普通历史查询不会解除待核实提交的防重保护。
 
-## 兑换码工具（同包 tool）
+## 兑换码（回环面板，不注册 MCP 工具）
 
-`redeem_code`（写）/ `redeem_history`（只读）与插件登录态共用 `plugin-auth.json` 里的面板凭据。
+插件不声明 `tool` 钩子：宿主不会往每轮请求里注入工具定义，智能体侧也没有 `redeem_code` / `redeem_history` 可调。兑换能力只在插件自起的回环面板里（provider 设置页的「兑换码」），面板把请求交给同一份内部实现（`POST /api/redeem` → `redeem_code`，`GET /api/history` → `redeem_history`），与插件登录态共用 `plugin-auth.json` 里的面板凭据。
 
 - 需要**面板账号 JWT**（`metadata.panelToken`）。只有 sk API key 时返回 `error_category:"AUTH"` 并提示改用面板账号登录；`api.keyruo.com` 的 sk key 实测 401 `INVALID_TOKEN`，不能兑换。
 - **严格成功判定**：必须 `code===0` 且 `data` 为非空对象；空 body、非 JSON、`success:false`/`ok:false`、缺业务码、`data` 为空一律失败；200 信封里的数字业务码（401/429/5xx）按 http_status 升格分类。响应体读取上限 1 MiB，超限给 `PANEL_RESPONSE_TOO_LARGE`。
 - `code` 原样发送：不 trim、不改大小写；本地只拒全空白/控制字符/超过 256 字符，以及 sk-/Bearer/JWT 形态的「误把凭据当兑换码」。
 - 成功返回 `success/message/redeemed_code_masked/activity/balance_before|after|delta/concurrency_before|after|delta/account/elapsed_ms`。余额快照失败给 `null` 并 `degraded:true` + `errors`，绝不填 0。
-- **POST 非幂等**：网络错误/5xx/超时/坏响应体/**请求发出后被取消**一律 `ambiguous:true` + `do_not_retry:true`，工具不自动重发；先用 `redeem_history` 确认是否已到账。发出前取消返回 `cancelled:true`（零网络、可安全重试）。
+- **POST 非幂等**：网络错误/5xx/超时/坏响应体/**请求发出后被取消**一律 `ambiguous:true` + `do_not_retry:true`，面板不自动重发；先点「兑换历史」确认是否已到账。发出前取消返回 `cancelled:true`（零网络、可安全重试）。
 - `REDEEM_CODE_LOCKED` 视为「处理中」：`ambiguous:true` + `do_not_retry:true` + `retry_after_sec:10`，先查历史再决定；`TOKEN_EXPIRED`/`INVALID_TOKEN`/裸 401 自动刷新一次并重发一次（401 表示未执行），刷新后仍失败才 `fatal:true`；`SESSION_BINDING_MISMATCH`/`TOKEN_REVOKED` 等直接 fatal。
 - 全局 deadline 45s，每跳取 `min(20s, 剩余)`；剩余不足 2s 不再发请求，返回 `partial:true`/`timed_out:true`。
-- **独立会话存储**：工具只读宿主 `plugin-auth.json`，轮换会话写入同配置目录的插件专属 `keyruo-panel-sessions.json`。按账号和初始登录代际（原 refresh/token 指纹）绑定，新实例优先采用该代际的新会话；重新登录后旧代际会话不再采纳。配置目录级磁盘锁跨进程串行保护「读最新→刷新→原子落盘」，搭车调用采纳已轮换值而不重复刷新，所有账号合并写入避免互相覆盖；锁等待响应取消及剩余预算。已有 sidecar 写前备份，备份失败停止覆盖；坏文件给明确错误且保留原件。写回失败返回 `degraded:true` + `errors[]` 提示重新登录风险，已成功兑换仍保留 `success:true`。所有面板请求统一使用凭据里的 `panelUa`。
+- **独立会话存储**：面板只读宿主 `plugin-auth.json`，轮换会话写入同配置目录的插件专属 `keyruo-panel-sessions.json`。按账号和初始登录代际（原 refresh/token 指纹）绑定，新实例优先采用该代际的新会话；重新登录后旧代际会话不再采纳。配置目录级磁盘锁跨进程串行保护「读最新→刷新→原子落盘」，搭车调用采纳已轮换值而不重复刷新，所有账号合并写入避免互相覆盖；锁等待响应取消及剩余预算。已有 sidecar 写前备份，备份失败停止覆盖；坏文件给明确错误且保留原件。写回失败返回 `degraded:true` + `errors[]` 提示重新登录风险，已成功兑换仍保留 `success:true`。所有面板请求统一使用凭据里的 `panelUa`。
 - POST 的 429 / `REDEEM_RATE_LIMITED` 返回 `retryable:false` + `do_not_retry:true`，避免直接重提同一码放大限流；GET 历史/余额查询保留可重试语义。凭据形态识别在副本上移除前导空白，合法兑换码仍原样发送。
-- **脱敏**：服务端 message/notes 回显整码也会被替换为 mask（大小写/分隔符变体都覆盖），结果 JSON 永不包含完整兑换码；`redeem_history` 每条只给 `code_masked/type/value/status/used_at/group`，同码同时间的重复行会收敛。
+- **脱敏**：服务端 message/notes 回显整码也会被替换为 mask（大小写/分隔符变体都覆盖），结果 JSON 永不包含完整兑换码；兑换历史每条只给 `code_masked/type/value/status/used_at/group`，同码同时间的重复行会收敛。
 - 会话绑定 `sha256(IP+UA)`：面板请求固定 UA 常量，不要与浏览器共用 token。
 - 凭据文件损坏（非法 JSON）与「空文件/未登录」区分：损坏返回 `STORE_CORRUPT` 且不覆盖原文件。
 - 面板登录要求 sk key 为**未脱敏明文**且匹配 `^sk-[A-Za-z0-9_-]{16,}$`；`sk-****1234` 这类展示值不会被当成凭据。

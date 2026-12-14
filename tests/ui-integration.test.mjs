@@ -36,6 +36,7 @@ async function assertProviderAndTools(plugin) {
   assert.equal(plugin.auth.provider, "keyruo")
   assert.equal(typeof plugin.auth.loader, "function")
   assert.equal(typeof plugin.auth.usage, "function")
+  assert.equal(plugin.tool, undefined, "不注册 MCP 工具面")
   const cfg = {}
   await plugin.config(cfg)
   assert.ok(Object.keys(cfg.provider.keyruo.models).length > 0)
@@ -43,10 +44,11 @@ async function assertProviderAndTools(plugin) {
   const loader = await plugin.auth.loader(async () => null)
   const response = await loader.fetch("https://never-requested.invalid/v1/chat/completions")
   assert.equal(response.status, 401)
-  const invalid = await plugin.tool.redeem_code.execute({ code: "" })
+  const tools = plugin._internal.tools
+  const invalid = await tools.redeem_code.execute({ code: "" })
   assert.equal(invalid.success, false)
   assert.equal(invalid.code, "INVALID_CODE_EMPTY")
-  const history = await plugin.tool.redeem_history.execute({})
+  const history = await tools.redeem_history.execute({})
   assert.equal(history.success, false)
   assert.equal(history.code, "PANEL_SIGN_IN_REQUIRED")
 }
