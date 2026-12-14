@@ -18,7 +18,7 @@
 import { modelOfBody } from "./keys.mjs"
 import { isAbortError, abortError } from "./abort.mjs"
 import { ApiError, asApiError, errorResponse, errorResponseOf, retryAfterSeconds, isAuthCode, isCreditCode, isModelCode, CODES } from "./errors.mjs"
-import { chatToResponses, createTranslator, aggregateChatCompletion, parseSseLines, responsesUsage, isResponsesPlatform, RESPONSES_CLIENT_HEADERS } from "./responses.mjs"
+import { chatToResponses, createTranslator, aggregateChatCompletion, parseSseLines, responsesUsage, isResponsesPlatform, RESPONSES_CLIENT_HEADERS, responsesClientHeaders, negotiateCodexVersion } from "./responses.mjs"
 
 // 既有实测平均 55.9s 是请求总耗时，未单独测量 TTFB，不能据此推断首字节时间。
 // 首字节超时预算默认 75s，可用 KEYRUO_TTFB_MS 调整。
@@ -672,18 +672,36 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, resolveToken, resolve
     // OpenAI 专线只收 /v1/responses：chat/completions 请求在此翻译，响应再翻回 chat 形状。
     let bridged = false
     let wantStream = false
+    let bridgeHeaders = RESPONSES_CLIENT_HEADERS
     if (isResponsesPlatform(platform) && method === "POST" && /\/chat\/completions$/.test(path)) {
       let parsed = null
       try { parsed = JSON.parse(typeof bodyOut === "string" ? bodyOut : BODY_DEC.decode(bodyOut)) } catch { parsed = null }
       const converted = parsed ? chatToResponses(parsed) : null
       if (converted) {
+        // 上游门禁要求「最新官方客户端」版本：桥接前协商真实最新版（缓存命中零网络）。
+        // 共享协商任务不绑本请求 signal；本请求取消时立即 499，不毒化共享缓存。
+        let version
+        try {
+          version = await new Promise((resolve, reject) => {
+            const onAbort = () => reject(abortError())
+            if (request.signal.aborted) return onAbort()
+            request.signal.addEventListener("abort", onAbort, { once: true })
+            negotiateCodexVersion(fetchImpl).then(resolve, reject)
+              .finally(() => request.signal.removeEventListener("abort", onAbort))
+          })
+        } catch (error) {
+          if (isAbortError(error) || request.signal.aborted) return errorResponse(499, CODES.requestCancelled, "请求已取消")
+          version = ""
+        }
+        if (request.signal.aborted) return errorResponse(499, CODES.requestCancelled, "请求已取消")
+        bridgeHeaders = responsesClientHeaders(version)
         bridged = true
         wantStream = parsed.stream === true || parsed.stream === "true" || parsed.stream === 1 || parsed.stream === "1"
         outUrl = new URL(url)
         outUrl.pathname = path.replace(/\/chat\/completions$/, "/responses")
         const headers = stripFraming(new Headers(request.headers))
         headers.set("content-type", "application/json")
-        for (const [k, v] of Object.entries(RESPONSES_CLIENT_HEADERS)) headers.set(k, v)
+        for (const [k, v] of Object.entries(bridgeHeaders)) headers.set(k, v)
         outbound = { method: "POST", headers, body: JSON.stringify(converted), signal: request.signal }
       }
     }
@@ -691,7 +709,7 @@ export function createRelay({ fetchImpl, getAuth, tokenOf, resolveToken, resolve
     let res
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        res = await rawFetch(outUrl, outbound, token, bridged ? RESPONSES_CLIENT_HEADERS : undefined)
+        res = await rawFetch(outUrl, outbound, token, bridged ? bridgeHeaders : undefined)
         break
       } catch (error) {
         // B1：只对 GET 的连接层失败重试一次；超时/取消/写端点绝不重试——

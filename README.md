@@ -27,6 +27,10 @@ KeyRuo（KEY RUO / api.keyruo.com）的 magpie provider 插件：把该站点的
 - 凭据读取器抛错/宿主取消 → `kept`（取消带 `cancelled:true`），不裸抛、不废账号；body 读取限时限量（1MiB 帽）
 - 超时（默认 15s，可注入）只给 `error`，不标 `expired`
 
+## v0.4.5 更新
+
+修复上游客户端门禁抬版导致的 GPT 全线 403。2026-12-14 起 KeyRuo 的 OpenAI 专线只放行「最新官方交互式编程客户端」：实测 `codex_cli_rs/0.150.0`（旧硬编码）与 `0.160.0` 均 `403 client_not_allowed`（请升级客户端至最新版本后重试），`0.170.0` 起 200。现在客户端版本不再硬编码：基线提到 `0.177.4`（npm `@openai/codex` 当日最新），每次桥接前向 npm registry 协商真实最新版，取 `max(基线, 远端)`——成功缓存 10min、失败 30s 节流、并发共享同一 inflight、5s `Promise.race` deadline（不假设 fetch 响应 AbortSignal）、超时迟到的 body 主动 cancel；协商期间调用方取消立即 499 且不毒化共享缓存，registry 不可达回退基线不阻断聊天。Claude 专线门禁认 body 的 Claude Code system 标识（不认 UA 版本），且上游账号池仍空（503），本版不动。测试 699/699（新增 `tests/version-negotiation.test.mjs` V1–V9）、check 463/463；活体 relay 200 SSE、出站 UA `codex_cli_rs/0.177.4`、`[DONE]` 收尾、无 error 帧。
+
 ## v0.4.4 更新
 
 精简掉 MCP 工具面：插件不再在工厂返回值里声明 `tool` 钩子，宿主不会往每轮请求注入 `redeem_code` / `redeem_history` 的工具定义，智能体侧也看不到 `magpie-keyruo_*` 工具。兑换能力没有减少——`src/tools.mjs` 的实现原样保留，只由回环兑换面板（`POST /api/redeem`、`GET /api/history`）调用，测试改从 `_internal.tools` 取；`scripts/check.mjs` 把「必须有 tool 钩子」换成「必须没有 tool 钩子 + 面板要用的实现仍在」，`tests/redeem.test.mjs`、`tests/ui-integration.test.mjs` 同步改成反向断言，删除已无对象的通用工具 schema 测试（`tests/tools.test.mjs` 与 `tests/fixtures/sample-tool.mjs`）。

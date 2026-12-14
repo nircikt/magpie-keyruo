@@ -1,6 +1,11 @@
-import { test } from 'node:test'
+import { test, beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { createRelay } from '../src/relay.mjs'
+import { CODEX_REGISTRY_URL, resetCodexVersionCache } from '../src/responses.mjs'
+// 桥接现在会先向 npm registry 协商客户端版本：mock 必须按 URL 分路，
+// 否则协商会消费/锁定聊天 mock 的共享流。每例重置缓存，杜绝失败 TTL 掩蔽。
+beforeEach(() => resetCodexVersionCache())
+const registryOr = (chatResponse) => async (url) => String(url) === CODEX_REGISTRY_URL ? Response.json({ version: '0.177.4' }) : chatResponse()
 const enc=new TextEncoder()
 const ev=(type,extra={})=>`data: ${JSON.stringify({type,...extra})}\n\n`
 const delta=ev('response.output_text.delta',{delta:'你好🙂'})
@@ -8,7 +13,7 @@ const done=ev('response.completed',{response:{status:'completed',usage:{input_to
 const request=async(parts,stream=true,opts={})=>{
  let cancelled=0
  const source=new ReadableStream({start(c){ for(const p of parts)c.enqueue(typeof p==='string'?enc.encode(p):p); if(!opts.open)c.close()},cancel(){cancelled++}})
- const relay=createRelay({fetchImpl:async()=>new Response(source,{headers:{'content-type':'text/event-stream'}}),getAuth:async()=>({key:'fixture'}),tokenOf:a=>a.key,resolveRoute:async()=>({token:'fixture',platform:'openai'}),idleMs:60})
+ const relay=createRelay({fetchImpl:registryOr(()=>new Response(source,{headers:{'content-type':'text/event-stream'}})),getAuth:async()=>({key:'fixture'}),tokenOf:a=>a.key,resolveRoute:async()=>({token:'fixture',platform:'openai'}),idleMs:60})
  const response=await relay('https://api.keyruo.invalid/v1/chat/completions',{method:'POST',signal:opts.signal,body:JSON.stringify({model:'m',stream,messages:[{role:'user',content:'x'}]})})
  return {response,cancelled:()=>cancelled}
 }

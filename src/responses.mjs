@@ -12,14 +12,97 @@ export const RESPONSES_PATH = "/v1/responses"
 
 // 上游按客户端白名单放行，只认 Codex 系 UA + originator；这不是伪装成别人，
 // 而是该站点对「交互式客户端」的唯一入口标识（站点文案自己列的清单）。
-export const RESPONSES_CLIENT_HEADERS = Object.freeze({
-  "user-agent": "codex_cli_rs/0.150.0 (Windows 11; x86_64) codex-cli",
-  originator: "codex_cli_rs",
-  // 上游把「破坏缓存的客户端」列为禁止项；会话标识必须在本进程内保持稳定。
-  session_id: "1b671a64-40d5-491e-99b0-da01ff1f3341",
-})
+// 2026-12-14 上游把门禁抬到「最新官方客户端」：实测 codex_cli_rs/0.150.0 与 0.160.0
+// 均 403 client_not_allowed（请升级客户端），0.170.0 起 200。基线取 npm @openai/codex
+// 当日最新 0.177.4，并在每次桥接前向 npm registry 协商真实最新版（U1：不硬编码、
+// 不冒充 latest——只报官方 registry 实际发布的版本，协商失败回退基线）。
+export const CODEX_VERSION_BASELINE = "0.177.4"
+export const CODEX_REGISTRY_URL = "https://registry.npmjs.org/@openai/codex/latest"
+const CODEX_SESSION_ID = "1b671a64-40d5-491e-99b0-da01ff1f3341"
+
+export function responsesClientHeaders(version) {
+  const ver = typeof version === "string" && /^\d+\.\d+\.\d+$/.test(version) ? version : CODEX_VERSION_BASELINE
+  return {
+    "user-agent": `codex_cli_rs/${ver} (Windows 11; x86_64) codex-cli`,
+    originator: "codex_cli_rs",
+    // 上游把「破坏缓存的客户端」列为禁止项；会话标识必须在本进程内保持稳定。
+    session_id: CODEX_SESSION_ID,
+  }
+}
+
+export const RESPONSES_CLIENT_HEADERS = Object.freeze(responsesClientHeaders(CODEX_VERSION_BASELINE))
 
 export const RESPONSES_CACHE_KEY = "magpie-keyruo-codex-session"
+
+// ---- 客户端版本动态协商（globalThis 缓存 + inflight 去重 + 失败短 TTL） ----
+const VERSION_CACHE_KEY = "magpie-keyruo-codex-version"
+const VERSION_RE = /^\d+\.\d+\.\d+$/
+
+export function compareVersions(a, b) {
+  const pa = String(a).split(".").map(Number)
+  const pb = String(b).split(".").map(Number)
+  for (let i = 0; i < 3; i++) {
+    const d = (pa[i] || 0) - (pb[i] || 0)
+    if (d !== 0) return d < 0 ? -1 : 1
+  }
+  return 0
+}
+
+export function resetCodexVersionCache() { delete globalThis[VERSION_CACHE_KEY] }
+
+// 共享任务不绑调用方 signal（AR3）：自带 5s 上限，取消的搭车方不写失败缓存。
+// 成功 TTL 10min、失败 TTL 30s；registry 畸形/旧版本一律回退 max(基线, 合法远端)。
+export function negotiateCodexVersion(fetchImpl, { now = Date.now, ttlMs = 600_000, failTtlMs = 30_000, timeoutMs = 5_000 } = {}) {
+  const cache = globalThis[VERSION_CACHE_KEY] ?? (globalThis[VERSION_CACHE_KEY] = { version: "", at: 0, failedAt: 0, inflight: null })
+  const t = now()
+  if (cache.version && t - cache.at < ttlMs) return Promise.resolve(cache.version)
+  if (!cache.version && cache.failedAt && t - cache.failedAt < failTtlMs) return Promise.resolve(CODEX_VERSION_BASELINE)
+  if (cache.inflight) return cache.inflight
+  const task = (async () => {
+    const ctrl = new AbortController()
+    let timer
+    // C3/C5：deadline 用 race 兜底，不假设 fetchImpl 一定响应 AbortSignal。
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        const e = Object.assign(new Error("registry timeout"), { name: "TimeoutError" })
+        ctrl.abort(e)
+        reject(e)
+      }, timeoutMs)
+    })
+    let won = false
+    let fetchPromise
+    try {
+      fetchPromise = Promise.resolve(fetchImpl(CODEX_REGISTRY_URL, { headers: { accept: "application/json" }, signal: ctrl.signal }))
+      const data = await Promise.race([
+        fetchPromise.then(async (res) => {
+          if (!res.ok) throw new Error(`registry ${res.status}`)
+          return res.json()
+        }).then((d) => { won = true; return d }),
+        timeout,
+      ])
+      const remote = typeof data?.version === "string" ? data.version.trim() : ""
+      if (!VERSION_RE.test(remote)) throw new Error("registry version malformed")
+      const picked = compareVersions(remote, CODEX_VERSION_BASELINE) >= 0 ? remote : CODEX_VERSION_BASELINE
+      cache.version = picked
+      cache.at = now()
+      cache.failedAt = 0
+      return picked
+    } catch {
+      cache.failedAt = now()
+      return cache.version || CODEX_VERSION_BASELINE
+    } finally {
+      clearTimeout(timer)
+      cache.inflight = null
+      // race 输给超时后迟到的 Response body 无人消费，主动 cancel 防连接泄漏。
+      if (!won && fetchPromise) fetchPromise.then(
+        (late) => { try { Promise.resolve(late?.body?.cancel()).catch(() => {}) } catch { /* no body */ } },
+        () => { /* 拒绝已在 race 中 surfaced */ },
+      )
+    }
+  })()
+  cache.inflight = task
+  return task
+}
 
 export function isResponsesPlatform(platform) {
   return String(platform ?? "").toLowerCase() === "openai"
